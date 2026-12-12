@@ -185,10 +185,21 @@ class ExplorePane(QWidget):
         self.results_list.setFont(mono_font(8))
         self.results_list.currentItemChanged.connect(self._on_selection_changed)
         self.results_list.itemSelectionChanged.connect(self._sync_buttons)
+        self.results_list.itemChanged.connect(lambda _item: self._sync_buttons())
         left_layout.addWidget(self.results_list, 1)
 
-        # Pagination bar
+        # Pagination + quick check bar
         pager = QHBoxLayout()
+        self.check_all_btn = QPushButton("Marcar todos")
+        self.check_all_btn.setEnabled(False)
+        self.check_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        pager.addWidget(self.check_all_btn)
+
+        self.uncheck_all_btn = QPushButton("Desmarcar")
+        self.uncheck_all_btn.setEnabled(False)
+        self.uncheck_all_btn.clicked.connect(lambda: self._set_all_checked(False))
+        pager.addWidget(self.uncheck_all_btn)
+
         self.prev_btn = QPushButton("← Anterior")
         self.prev_btn.setEnabled(False)
         self.prev_btn.clicked.connect(lambda: self._run_search(page=max(1, self._current_page - 1)))
@@ -301,19 +312,22 @@ class ExplorePane(QWidget):
         if result.seed:
             self._random_seed = result.seed
 
+        self.results_list.blockSignals(True)
         self.results_list.clear()
-        self.results_list.scrollToTop()
-        self._preview_item_id = None
-        self.preview_panel.set_placeholder("Selecciona una miniatura para previsualizar")
-        self.meta_lbl.setText("Sin selección.")
-
         for idx, item in enumerate(self._items):
             badge = " ✓≥mon" if self._meets_monitor(item) else ""
             label = f"{item.width}×{item.height}{badge}\n({item.aspect_label})"
             lw_item = QListWidgetItem(label)
+            lw_item.setFlags(lw_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            lw_item.setCheckState(Qt.CheckState.Unchecked)
             lw_item.setData(Qt.ItemDataRole.UserRole, idx)
             lw_item.setToolTip(f"{item.filename_stem}{item.ext} — {item.size_human}")
             self.results_list.addItem(lw_item)
+        self.results_list.blockSignals(False)
+        self.results_list.scrollToTop()
+        self._preview_item_id = None
+        self.preview_panel.set_placeholder("Selecciona una miniatura para previsualizar")
+        self.meta_lbl.setText("Sin selección.")
 
         self.prev_btn.setEnabled(self._current_page > 1)
         self.next_btn.setEnabled(self._current_page < self._last_page)
@@ -394,9 +408,29 @@ class ExplorePane(QWidget):
             return
         self.preview_panel.set_placeholder("No se pudo cargar la vista previa.")
 
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.results_list.blockSignals(True)
+        for row in range(self.results_list.count()):
+            it = self.results_list.item(row)
+            if it is not None:
+                it.setCheckState(state)
+        self.results_list.blockSignals(False)
+        self._sync_buttons()
+
+    def _checked_list_items(self) -> list[QListWidgetItem]:
+        out: list[QListWidgetItem] = []
+        for row in range(self.results_list.count()):
+            it = self.results_list.item(row)
+            if it is not None and it.checkState() == Qt.CheckState.Checked:
+                out.append(it)
+        return out
+
     def _selected_search_items(self) -> list[SearchItem]:
+        checked = self._checked_list_items()
+        source_items = checked if checked else self.results_list.selectedItems()
         out: list[SearchItem] = []
-        for lw_item in self.results_list.selectedItems():
+        for lw_item in source_items:
             idx = int(lw_item.data(Qt.ItemDataRole.UserRole))
             if 0 <= idx < len(self._items):
                 out.append(self._items[idx])
@@ -412,7 +446,11 @@ class ExplorePane(QWidget):
 
     def _sync_buttons(self) -> None:
         busy = bool(self._dl_worker and self._dl_worker.isRunning())
-        n = len(self.results_list.selectedItems())
+        has_results = self.results_list.count() > 0
+        checked = self._checked_list_items()
+        n = len(checked) if checked else len(self.results_list.selectedItems())
+        self.check_all_btn.setEnabled(has_results)
+        self.uncheck_all_btn.setEnabled(bool(checked))
         self.save_direct_btn.setEnabled((not busy) and n > 0)
         self.upscale_btn.setEnabled((not busy) and n > 0)
         cur = self.results_list.currentItem()

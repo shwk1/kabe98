@@ -299,6 +299,7 @@ class DownloadTab(QWidget):
         self.files_list.setFont(mono_font(8))
         self.files_list.currentItemChanged.connect(self._on_item_selected)
         self.files_list.itemSelectionChanged.connect(self._sync_action_buttons)
+        self.files_list.itemChanged.connect(lambda _item: self._sync_action_buttons())
         tray_split.addWidget(self.files_list)
 
         preview_container = QWidget()
@@ -322,6 +323,16 @@ class DownloadTab(QWidget):
         files_layout.addWidget(tray_split, 1)
 
         files_btns = QHBoxLayout()
+        self.check_all_staging_btn = QPushButton("Marcar todas")
+        self.check_all_staging_btn.setEnabled(False)
+        self.check_all_staging_btn.clicked.connect(lambda: self._set_all_staging_checked(True))
+        files_btns.addWidget(self.check_all_staging_btn)
+
+        self.uncheck_all_staging_btn = QPushButton("Desmarcar")
+        self.uncheck_all_staging_btn.setEnabled(False)
+        self.uncheck_all_staging_btn.clicked.connect(lambda: self._set_all_staging_checked(False))
+        files_btns.addWidget(self.uncheck_all_staging_btn)
+
         self.send_all_btn = QPushButton("Enviar todas a Escalar (GPU) →")
         self.send_all_btn.setProperty("primary", True)
         self.send_all_btn.setEnabled(False)
@@ -444,9 +455,13 @@ class DownloadTab(QWidget):
 
         short_name = path.name if len(path.name) <= 20 else f"{path.name[:17]}..."
         item = QListWidgetItem(icon, short_name)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Unchecked)
         item.setToolTip(path.name)
         item.setData(Qt.ItemDataRole.UserRole, str(path))
+        self.files_list.blockSignals(True)
         self.files_list.addItem(item)
+        self.files_list.blockSignals(False)
         self._path_to_item[path] = item
 
         if update_header:
@@ -478,13 +493,43 @@ class DownloadTab(QWidget):
             self.preview_meta_lbl.setText(path.name)
         self._sync_action_buttons()
 
+    def _set_all_staging_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.files_list.blockSignals(True)
+        for row in range(self.files_list.count()):
+            it = self.files_list.item(row)
+            if it is not None:
+                it.setCheckState(state)
+        self.files_list.blockSignals(False)
+        self._sync_action_buttons()
+
+    def _checked_staging_items(self) -> list[QListWidgetItem]:
+        out: list[QListWidgetItem] = []
+        for row in range(self.files_list.count()):
+            it = self.files_list.item(row)
+            if it is not None and it.checkState() == Qt.CheckState.Checked:
+                out.append(it)
+        return out
+
+    def _target_staging_items(self) -> list[QListWidgetItem]:
+        checked = self._checked_staging_items()
+        return checked if checked else self.files_list.selectedItems()
+
     def _sync_action_buttons(self) -> None:
         has_files = bool(self._downloaded_files)
-        has_sel = bool(self.files_list.selectedItems())
+        checked = self._checked_staging_items()
+        targets = checked if checked else self.files_list.selectedItems()
+        has_sel = bool(targets)
+        self.check_all_staging_btn.setEnabled(has_files)
+        self.uncheck_all_staging_btn.setEnabled(bool(checked))
         self.send_all_btn.setEnabled(has_files)
         self.send_sel_btn.setEnabled(has_sel)
         self.discard_sel_btn.setEnabled(has_sel)
         self.clear_staging_btn.setEnabled(has_files)
+        if len(targets) > 1:
+            self.send_sel_btn.setText(f"Enviar {len(targets)} marcadas →")
+        else:
+            self.send_sel_btn.setText("Enviar seleccionadas →")
         self._update_staging_header()
 
     def _update_staging_header(self) -> None:
@@ -547,13 +592,13 @@ class DownloadTab(QWidget):
     def _send_selected_to_upscale(self) -> None:
         selected = [
             Path(item.data(Qt.ItemDataRole.UserRole))
-            for item in self.files_list.selectedItems()
+            for item in self._target_staging_items()
         ]
         if selected:
             self.send_to_upscale.emit(selected)
 
     def _discard_selected(self) -> None:
-        selected_items = self.files_list.selectedItems()
+        selected_items = self._target_staging_items()
         if not selected_items:
             return
         for item in selected_items:

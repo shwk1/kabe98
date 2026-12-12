@@ -93,6 +93,7 @@ class LibraryTab(QWidget):
         self.table.setFont(mono_font(9))
         self.table.currentCellChanged.connect(self._on_selection_changed)
         self.table.itemSelectionChanged.connect(self._sync_selection_buttons)
+        self.table.itemChanged.connect(lambda _item: self._sync_selection_buttons())
         splitter.addWidget(self.table)
 
         preview_box = QGroupBox("Vista previa y acciones")
@@ -170,12 +171,15 @@ class LibraryTab(QWidget):
             out.append(info)
 
         self._filtered = out
+        self.table.blockSignals(True)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         for row, info in enumerate(self._filtered):
             self.table.insertRow(row)
             status = "NixOS (solo lectura)" if info.is_protected else ("Baja res." if info.is_low_res else "OK")
             name_item = QTableWidgetItem(info.path.name)
+            name_item.setFlags(name_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            name_item.setCheckState(Qt.CheckState.Unchecked)
             name_item.setData(Qt.ItemDataRole.UserRole, info)
             self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(f"{info.width}×{info.height}"))
@@ -183,9 +187,11 @@ class LibraryTab(QWidget):
             self.table.setItem(row, 3, QTableWidgetItem(info.size_human))
             self.table.setItem(row, 4, QTableWidgetItem(status))
         self.table.setSortingEnabled(True)
+        self.table.blockSignals(False)
 
         if self._filtered:
             self.table.selectRow(0)
+            self._on_selection_changed(0, 0, -1, -1)
         else:
             self._on_selection_changed(-1, 0, -1, 0)
 
@@ -202,6 +208,15 @@ class LibraryTab(QWidget):
         return self._info_at_row(self.table.currentRow())
 
     def _selected_infos(self) -> list[ImageInfo]:
+        checked: list[ImageInfo] = []
+        for row in range(self.table.rowCount()):
+            it = self.table.item(row, 0)
+            if it is not None and it.checkState() == Qt.CheckState.Checked:
+                info = self._info_at_row(row)
+                if info is not None:
+                    checked.append(info)
+        if checked:
+            return checked
         rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
         out: list[ImageInfo] = []
         for row in rows:

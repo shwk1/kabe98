@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QUrl, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -145,6 +145,14 @@ class UpscaleTab(QWidget):
         clear_btn = QPushButton("Limpiar cola")
         clear_btn.clicked.connect(self._clear_queue)
         qbar.addWidget(clear_btn)
+
+        check_all_btn = QPushButton("Marcar todas")
+        check_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        qbar.addWidget(check_all_btn)
+
+        uncheck_all_btn = QPushButton("Desmarcar")
+        uncheck_all_btn.clicked.connect(lambda: self._set_all_checked(False))
+        qbar.addWidget(uncheck_all_btn)
 
         qbar.addStretch(1)
 
@@ -347,7 +355,10 @@ class UpscaleTab(QWidget):
                 res_txt = "?"
                 asp_txt = "?"
             self._queue_sizes.append(size)
-            self.table.setItem(row, 0, QTableWidgetItem(p.name))
+            name_item = QTableWidgetItem(p.name)
+            name_item.setFlags(name_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            name_item.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(res_txt))
             self.table.setItem(row, 2, QTableWidgetItem(asp_txt))
             self.table.setItem(row, 3, QTableWidgetItem(self._estimate_output_label(size)))
@@ -399,13 +410,30 @@ class UpscaleTab(QWidget):
         self.progress_bar.setValue(0)
         self.status_lbl.setText("Cola vacía.")
 
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self.table.rowCount()):
+            it = self.table.item(row, 0)
+            if it is not None:
+                it.setCheckState(state)
+
+    def _is_row_checked(self, row: int) -> bool:
+        it = self.table.item(row, 0)
+        return it is not None and it.checkState() == Qt.CheckState.Checked
+
     def _start_batch(self) -> None:
         if not self._queue:
             self.status_message.emit("Agrega al menos una imagen a la cola.")
             return
-        pending_indices = [i for i, done in enumerate(self._row_done) if not done]
+        pending_indices = [
+            i
+            for i, done in enumerate(self._row_done)
+            if (not done) and self._is_row_checked(i)
+        ]
         if not pending_indices:
-            self.status_message.emit("Todas las imágenes de la cola ya están escaladas.")
+            self.status_message.emit(
+                "No hay imágenes marcadas pendientes en la cola."
+            )
             return
         m = self._selected_model()
         if not m or not m.is_installed or m.path is None:
