@@ -17,19 +17,67 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
     """Draws [Thumbnail] -> [Title] -> [Centered Checkbox] inside IconMode QListWidget."""
 
     _CHECK_BOX_SIZE = 16
-    _CHECK_AREA_H = 24
-    _TEXT_H = 28
+    _CHECK_AREA_H = 22
+    _TEXT_H = 34
+    _GAP = 4
     _PAD = 4
 
-    def _checkbox_rect(self, item_rect: QRect) -> QRect:
-        sz = self._CHECK_BOX_SIZE
-        x = item_rect.left() + (item_rect.width() - sz) // 2
-        y = item_rect.bottom() - self._CHECK_AREA_H + (self._CHECK_AREA_H - sz) // 2
-        return QRect(x, y, sz, sz)
+    def _icon_size(self, option: QStyleOptionViewItem) -> tuple[int, int]:
+        w = option.decorationSize.width() if option.decorationSize.isValid() else 160
+        h = option.decorationSize.height() if option.decorationSize.isValid() else 100
+        return w, h
 
-    def _checkbox_hit_rect(self, item_rect: QRect) -> QRect:
+    def sizeHint(  # noqa: N802
+        self,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> QSize:
+        _ = index
+        icon_w, icon_h = self._icon_size(option)
+        total_w = icon_w + 2 * self._PAD + 8
+        total_h = (
+            self._PAD
+            + icon_h
+            + self._GAP
+            + self._TEXT_H
+            + self._GAP
+            + self._CHECK_AREA_H
+            + self._PAD
+        )
+        return QSize(total_w, total_h)
+
+    def _layout_rects(
+        self,
+        item_rect: QRect,
+        icon_w: int,
+        icon_h: int,
+    ) -> tuple[QRect, QRect, QRect]:
+        thumb_rect = QRect(
+            item_rect.left() + (item_rect.width() - icon_w) // 2,
+            item_rect.top() + self._PAD,
+            icon_w,
+            icon_h,
+        )
+        text_rect = QRect(
+            item_rect.left() + self._PAD,
+            thumb_rect.bottom() + self._GAP,
+            item_rect.width() - 2 * self._PAD,
+            self._TEXT_H,
+        )
+        sz = self._CHECK_BOX_SIZE
+        cb_x = item_rect.left() + (item_rect.width() - sz) // 2
+        cb_y = text_rect.bottom() + self._GAP + (self._CHECK_AREA_H - sz) // 2
+        cb_rect = QRect(cb_x, cb_y, sz, sz)
+        return thumb_rect, text_rect, cb_rect
+
+    def _checkbox_rect(self, item_rect: QRect, option: QStyleOptionViewItem | None = None) -> QRect:
+        icon_w, icon_h = self._icon_size(option) if option is not None else (160, 100)
+        _thumb, _text, cb_rect = self._layout_rects(item_rect, icon_w, icon_h)
+        return cb_rect
+
+    def _checkbox_hit_rect(self, item_rect: QRect, option: QStyleOptionViewItem) -> QRect:
         # Generous click target around the bottom checkbox
-        return self._checkbox_rect(item_rect).adjusted(-8, -4, 8, 4)
+        return self._checkbox_rect(item_rect, option).adjusted(-10, -4, 10, 6)
 
     def paint(
         self,
@@ -43,9 +91,11 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
         style = widget.style() if widget is not None else QApplication.style()
 
         rect = opt.rect
+        icon_w, icon_h = self._icon_size(opt)
+        thumb_rect, text_rect, cb_rect = self._layout_rects(rect, icon_w, icon_h)
         is_selected = bool(opt.state & QStyle.StateFlag.State_Selected)
         check_state = index.data(Qt.ItemDataRole.CheckStateRole)
-        is_checked = check_state == Qt.CheckState.Checked
+        is_checked = check_state in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
 
         painter.save()
 
@@ -63,14 +113,6 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
 
         # 1. Thumbnail centered at top
         icon: QIcon = opt.icon
-        icon_w = opt.decorationSize.width() if opt.decorationSize.isValid() else 160
-        icon_h = opt.decorationSize.height() if opt.decorationSize.isValid() else 100
-        thumb_rect = QRect(
-            rect.left() + (rect.width() - icon_w) // 2,
-            rect.top() + self._PAD,
-            icon_w,
-            icon_h,
-        )
         if not icon.isNull():
             pix = icon.pixmap(QSize(icon_w, icon_h))
             px = thumb_rect.left() + (thumb_rect.width() - pix.width()) // 2
@@ -78,12 +120,6 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
             painter.drawPixmap(px, py, pix)
 
         # 2. Title centered below thumbnail
-        text_rect = QRect(
-            rect.left() + self._PAD,
-            thumb_rect.bottom() + 3,
-            rect.width() - 2 * self._PAD,
-            self._TEXT_H,
-        )
         text_color = (
             opt.palette.highlightedText().color()
             if is_selected
@@ -97,10 +133,10 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
             opt.text,
         )
 
-        # 3. Native checkbox centered below title
+        # 3. Native checkbox strictly below title
         if check_state is not None:
             cb_opt = QStyleOptionButton()
-            cb_opt.rect = self._checkbox_rect(rect)
+            cb_opt.rect = cb_rect
             cb_opt.state = QStyle.StateFlag.State_Enabled
             if is_checked:
                 cb_opt.state |= QStyle.StateFlag.State_On
@@ -129,23 +165,17 @@ class BottomCheckThumbDelegate(QStyledItemDelegate):
         if event.type() == QEvent.Type.MouseButtonRelease:
             if event.button() == Qt.MouseButton.LeftButton:
                 pos = event.position().toPoint()
-                if self._checkbox_hit_rect(option.rect).contains(pos):
+                if self._checkbox_hit_rect(option.rect, option).contains(pos):
                     cur = index.data(Qt.ItemDataRole.CheckStateRole)
-                    nxt = (
-                        Qt.CheckState.Unchecked
-                        if cur == Qt.CheckState.Checked
-                        else Qt.CheckState.Checked
-                    )
+                    is_checked = cur in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
+                    nxt = Qt.CheckState.Unchecked if is_checked else Qt.CheckState.Checked
                     return bool(model.setData(index, nxt, Qt.ItemDataRole.CheckStateRole))
             return False
 
         if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space:
             cur = index.data(Qt.ItemDataRole.CheckStateRole)
-            nxt = (
-                Qt.CheckState.Unchecked
-                if cur == Qt.CheckState.Checked
-                else Qt.CheckState.Checked
-            )
+            is_checked = cur in (Qt.CheckState.Checked, Qt.CheckState.Checked.value)
+            nxt = Qt.CheckState.Unchecked if is_checked else Qt.CheckState.Checked
             return bool(model.setData(index, nxt, Qt.ItemDataRole.CheckStateRole))
 
         return False

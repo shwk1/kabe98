@@ -177,7 +177,7 @@ class ExplorePane(QWidget):
         self.results_list = QListWidget()
         self.results_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.results_list.setIconSize(QSize(160, 100))
-        self.results_list.setGridSize(QSize(176, 160))
+        self.results_list.setGridSize(QSize(184, 178))
         self.results_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.results_list.setMovement(QListWidget.Movement.Static)
         self.results_list.setWordWrap(True)

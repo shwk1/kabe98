@@ -291,7 +291,7 @@ class DownloadTab(QWidget):
         self.files_list = QListWidget()
         self.files_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.files_list.setIconSize(QSize(128, 86))
-        self.files_list.setGridSize(QSize(144, 146))
+        self.files_list.setGridSize(QSize(152, 164))
         self.files_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.files_list.setMovement(QListWidget.Movement.Static)
         self.files_list.setWordWrap(True)
