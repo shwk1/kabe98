@@ -492,7 +492,9 @@ class UpscaleTab(QWidget):
 
     def _on_item_failed(self, row_idx: int, err: str) -> None:
         self.table.setItem(row_idx, 4, QTableWidgetItem("ERROR"))
-        self.table.setItem(row_idx, 5, QTableWidgetItem(err[:120]))
+        err_item = QTableWidgetItem(err[:120])
+        err_item.setToolTip(err)
+        self.table.setItem(row_idx, 5, err_item)
 
     def _on_batch_finished(self, cancelled: bool) -> None:
         self.start_btn.setEnabled(True)

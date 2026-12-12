@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 
-from kabe98 import __version__
+from kabe98 import __codename__, __version__
 from kabe98.core.config import AppConfig
 from kabe98.core.search import close_http_client
 from kabe98.core.upscaler import UpscaleEngine, UpscaleResult, query_gpu_status
@@ -41,7 +41,9 @@ class MainWindow(QMainWindow):
         self._engine = UpscaleEngine(use_fp16=config.use_fp16)
         self._monitor_size = self._detect_monitor_size()
 
-        self.setWindowTitle(f"kabe98 — Neo-Win98 Wallpaper Studio v{__version__}")
+        self.setWindowTitle(
+            f'kabe98 — Neo-Win98 Wallpaper Studio v{__version__} "{__codename__}"'
+        )
         self.resize(1240, 780)
 
         self._build_menu()
@@ -237,7 +239,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "Acerca de kabe98",
-            f"<b>kabe98 v{__version__}</b><br>"
+            f'<b>kabe98 v{__version__} "{__codename__}"</b><br>'
             "Buscador SFW (Wallhaven, Konachan, archive.org / gallery-dl) y Upscaling GPU para cualquier fondo de pantalla.<br><br>"
             f"<b>Estética:</b> Neo-Win98 (Win98Classic / Win98Dark)<br>"
             f"<b>GPU:</b> {st.name}<br>"
@@ -246,6 +248,20 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        pending = self.compare_tab.pending_count()
+        if pending > 0:
+            reply = QMessageBox.question(
+                self,
+                "Salir de kabe98",
+                f"Hay {pending} imagen(es) escalada(s) pendiente(s) en el Comparador.\n"
+                "Si sales ahora se descartarán los temporales sin aprobar.\n\n"
+                "¿Salir de todos modos?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         self.download_tab.shutdown()
         self.upscale_tab.shutdown()
         self.library_tab.shutdown()

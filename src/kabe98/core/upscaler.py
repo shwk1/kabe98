@@ -358,7 +358,8 @@ class UpscaleEngine:
         out_path = unique_dest_path(
             out_dir, f"{src_path.stem}_{scale}x_{model_path.stem}", f".{fmt_clean}"
         )
-        save_image(upscaled, out_path, fmt=fmt_clean, quality=quality)
+        # Fast compression (level 1) for ephemeral cache/upscaled PNGs
+        save_image(upscaled, out_path, fmt=fmt_clean, quality=quality, compress_level=1)
         elapsed = time.perf_counter() - t0
         return UpscaleResult(
             src_path=src_path,

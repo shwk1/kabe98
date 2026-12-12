@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QGroupBox,
@@ -233,6 +233,11 @@ class ExplorePane(QWidget):
         self.upscale_btn.clicked.connect(lambda: self._download_selected("upscale"))
         r_layout.addWidget(self.upscale_btn)
 
+        self.open_web_btn = QPushButton("Abrir página original ↗")
+        self.open_web_btn.setEnabled(False)
+        self.open_web_btn.clicked.connect(self._open_current_page)
+        r_layout.addWidget(self.open_web_btn)
+
         self.dl_status_lbl = QLabel("")
         self.dl_status_lbl.setFont(mono_font(8))
         r_layout.addWidget(self.dl_status_lbl)
@@ -397,11 +402,25 @@ class ExplorePane(QWidget):
                 out.append(self._items[idx])
         return out
 
+    def _open_current_page(self) -> None:
+        cur = self.results_list.currentItem()
+        if cur is None:
+            return
+        idx = int(cur.data(Qt.ItemDataRole.UserRole))
+        if 0 <= idx < len(self._items) and self._items[idx].page_url:
+            QDesktopServices.openUrl(QUrl(self._items[idx].page_url))
+
     def _sync_buttons(self) -> None:
         busy = bool(self._dl_worker and self._dl_worker.isRunning())
         n = len(self.results_list.selectedItems())
         self.save_direct_btn.setEnabled((not busy) and n > 0)
         self.upscale_btn.setEnabled((not busy) and n > 0)
+        cur = self.results_list.currentItem()
+        has_url = False
+        if cur is not None:
+            idx = int(cur.data(Qt.ItemDataRole.UserRole))
+            has_url = 0 <= idx < len(self._items) and bool(self._items[idx].page_url)
+        self.open_web_btn.setEnabled(has_url)
         if n > 1:
             self.save_direct_btn.setText(f"Guardar {n} fondos directo en ~/Pictures/Wallpapers")
             self.upscale_btn.setText(f"Descargar {n} fondos y Escalar (GPU) →")

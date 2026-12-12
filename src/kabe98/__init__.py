@@ -1,3 +1,4 @@
-"""kabe98 — Neo-Win98 Anime Wallpaper Downloader & GPU Upscaler."""
+"""kabe98 — Neo-Win98 Wallpaper Downloader & GPU Upscaler."""
 
-__version__ = "0.1.0"
+__version__ = "1.1.0"
+__codename__ = "Ñio"

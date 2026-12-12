@@ -137,6 +137,9 @@ class CompareTab(QWidget):
         splitter.setStretchFactor(1, 3)
         root.addWidget(splitter, 1)
 
+    def pending_count(self) -> int:
+        return len(self._items)
+
     def add_result(self, res: UpscaleResult) -> None:
         self._items.append(res)
         item = QListWidgetItem(
@@ -254,12 +257,23 @@ class CompareTab(QWidget):
     def _approve_all(self) -> None:
         if not self._items:
             return
+        if float(self.crop_combo.currentData() or 0.0) > 0.0:
+            reply = QMessageBox.question(
+                self,
+                "Aprobar todo",
+                "Tienes un recorte manual activo.\n"
+                "«Aprobar todo» guardará cada imagen en su proporción original sin aplicar el recorte actual al resto del lote.\n\n"
+                "¿Continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         saved_count = 0
         errors: list[str] = []
         while self._items:
             res = self._items[0]
             try:
-                self._save_result(res, self._crop_box_for(res))
+                self._save_result(res, None)
                 saved_count += 1
             except Exception as exc:
                 errors.append(f"{res.src_path.name}: {exc}")

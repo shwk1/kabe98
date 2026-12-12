@@ -87,10 +87,12 @@ class LibraryTab(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setSortingEnabled(True)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setFont(mono_font(9))
         self.table.currentCellChanged.connect(self._on_selection_changed)
+        self.table.itemSelectionChanged.connect(self._sync_selection_buttons)
         splitter.addWidget(self.table)
 
         preview_box = QGroupBox("Vista previa y acciones")
@@ -168,37 +170,68 @@ class LibraryTab(QWidget):
             out.append(info)
 
         self._filtered = out
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         for row, info in enumerate(self._filtered):
             self.table.insertRow(row)
             status = "NixOS (solo lectura)" if info.is_protected else ("Baja res." if info.is_low_res else "OK")
-            self.table.setItem(row, 0, QTableWidgetItem(info.path.name))
+            name_item = QTableWidgetItem(info.path.name)
+            name_item.setData(Qt.ItemDataRole.UserRole, info)
+            self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(f"{info.width}×{info.height}"))
             self.table.setItem(row, 2, QTableWidgetItem(info.aspect_label))
             self.table.setItem(row, 3, QTableWidgetItem(info.size_human))
             self.table.setItem(row, 4, QTableWidgetItem(status))
+        self.table.setSortingEnabled(True)
 
         if self._filtered:
             self.table.selectRow(0)
         else:
             self._on_selection_changed(-1, 0, -1, 0)
 
-    def _current_info(self) -> ImageInfo | None:
-        row = self.table.currentRow()
-        if row < 0 or row >= len(self._filtered):
+    def _info_at_row(self, row: int) -> ImageInfo | None:
+        if row < 0 or row >= self.table.rowCount():
             return None
-        return self._filtered[row]
+        item = self.table.item(row, 0)
+        if item is None:
+            return None
+        info = item.data(Qt.ItemDataRole.UserRole)
+        return info if isinstance(info, ImageInfo) else None
+
+    def _current_info(self) -> ImageInfo | None:
+        return self._info_at_row(self.table.currentRow())
+
+    def _selected_infos(self) -> list[ImageInfo]:
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        out: list[ImageInfo] = []
+        for row in rows:
+            info = self._info_at_row(row)
+            if info is not None:
+                out.append(info)
+        return out
+
+    def _sync_selection_buttons(self) -> None:
+        selected = self._selected_infos()
+        n = len(selected)
+        self.upscale_btn.setEnabled(n > 0)
+        self.apply_btn.setEnabled(self._current_info() is not None)
+        trashable = [info for info in selected if not info.is_protected]
+        self.trash_btn.setEnabled(bool(trashable))
+        if n > 1:
+            self.upscale_btn.setText(f"Enviar {n} fondos a Escalar (GPU) →")
+            self.trash_btn.setText(f"Mover {len(trashable)} a Papelera")
+        else:
+            self.upscale_btn.setText("Enviar a Escalar (GPU) →")
+            self.trash_btn.setText("Mover a Papelera")
 
     def _on_selection_changed(self, row: int, _col: int, _prev_r: int, _prev_c: int) -> None:
-        if row < 0 or row >= len(self._filtered):
+        info = self._info_at_row(row)
+        if info is None:
             self.preview_panel.set_placeholder("Sin selección")
             self.info_lbl.setText("")
-            self.upscale_btn.setEnabled(False)
-            self.apply_btn.setEnabled(False)
-            self.trash_btn.setEnabled(False)
+            self._sync_selection_buttons()
             return
 
-        info = self._filtered[row]
         self.preview_panel.load_path(info.path)
 
         prot_note = "\n[Protegido: symlink de NixOS /nix/store]" if info.is_protected else ""
@@ -207,14 +240,12 @@ class LibraryTab(QWidget):
             f"Resolución: {info.width}×{info.height} ({info.aspect_label})\n"
             f"Formato: {info.fmt} | Peso: {info.size_human}{prot_note}"
         )
-        self.upscale_btn.setEnabled(True)
-        self.apply_btn.setEnabled(True)
-        self.trash_btn.setEnabled(not info.is_protected)
+        self._sync_selection_buttons()
 
     def _send_selected_to_upscale(self) -> None:
-        info = self._current_info()
-        if info:
-            self.send_to_upscale.emit([info.path])
+        selected = self._selected_infos()
+        if selected:
+            self.send_to_upscale.emit([info.path for info in selected])
 
     def _apply_selected(self) -> None:
         info = self._current_info()
@@ -227,20 +258,31 @@ class LibraryTab(QWidget):
             QMessageBox.warning(self, "KDE Plasma", msg)
 
     def trash_selected(self) -> None:
-        info = self._current_info()
-        if not info or info.is_protected:
+        trashable = [info for info in self._selected_infos() if not info.is_protected]
+        if not trashable:
             return
+        prompt = (
+            f"¿Mover '{trashable[0].path.name}' a la papelera?"
+            if len(trashable) == 1
+            else f"¿Mover {len(trashable)} fondos seleccionados a la papelera?"
+        )
         reply = QMessageBox.question(
             self,
             "Mover a Papelera",
-            f"¿Mover '{info.path.name}' a la papelera?",
+            prompt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         try:
-            trash_wallpaper(info.path)
-            self.status_message.emit(f"Movido a Papelera: {info.path.name}")
+            for info in trashable:
+                trash_wallpaper(info.path)
+            msg = (
+                f"Movido a Papelera: {trashable[0].path.name}"
+                if len(trashable) == 1
+                else f"Movidos {len(trashable)} fondos a la Papelera."
+            )
+            self.status_message.emit(msg)
             self.refresh()
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))

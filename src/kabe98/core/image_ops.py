@@ -161,6 +161,7 @@ def save_image(
     *,
     fmt: str = "png",
     quality: int = 95,
+    compress_level: int = 4,
 ) -> Path:
     fmt_clean = normalize_output_format(fmt)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -170,5 +171,5 @@ def save_image(
     elif fmt_clean == "webp":
         img.save(dest, format="WEBP", quality=quality, method=5)
     else:
-        img.save(dest, format="PNG", compress_level=4)
+        img.save(dest, format="PNG", compress_level=max(0, min(9, int(compress_level))))
     return dest

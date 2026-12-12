@@ -4,8 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import (
+    QColor,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QResizeEvent,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import QWidget
 
 
@@ -18,6 +26,9 @@ class BeforeAfterView(QWidget):
         self.setMouseTracking(True)
         self._before: QPixmap | None = None
         self._after: QPixmap | None = None
+        self._before_fit: QPixmap | None = None
+        self._after_fit: QPixmap | None = None
+        self._fit_cache_size: QSize = QSize()
         self._split: float = 0.5
         self._zoom: float = 0.0  # 0.0 = fit to widget
         self._pan = QPointF(0.0, 0.0)
@@ -26,9 +37,36 @@ class BeforeAfterView(QWidget):
         self._last_mouse = QPointF(0.0, 0.0)
         self._crop_box: tuple[float, float, float, float] | None = None
 
+    def _invalidate_fit_cache(self) -> None:
+        self._before_fit = None
+        self._after_fit = None
+        self._fit_cache_size = QSize()
+
+    def _ensure_fit_cache(self, target_size: QSize) -> tuple[QPixmap, QPixmap]:
+        assert self._before is not None and self._after is not None
+        if (
+            self._before_fit is not None
+            and self._after_fit is not None
+            and self._fit_cache_size == target_size
+        ):
+            return self._before_fit, self._after_fit
+        self._before_fit = self._before.scaled(
+            target_size,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        self._after_fit = self._after.scaled(
+            target_size,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._fit_cache_size = target_size
+        return self._before_fit, self._after_fit
+
     def set_images(self, before_path: Path, after_path: Path) -> None:
         self._before = QPixmap(str(before_path))
         self._after = QPixmap(str(after_path))
+        self._invalidate_fit_cache()
         self._zoom = 0.0
         self._pan = QPointF(0.0, 0.0)
         self._split = 0.5
@@ -37,8 +75,13 @@ class BeforeAfterView(QWidget):
     def clear_images(self) -> None:
         self._before = None
         self._after = None
+        self._invalidate_fit_cache()
         self._crop_box = None
         self.update()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._invalidate_fit_cache()
 
     def set_zoom(self, zoom: float) -> None:
         """Set zoom factor (0.0 = fit, 1.0 = 100%, 2.0 = 200%)."""
@@ -86,18 +129,24 @@ class BeforeAfterView(QWidget):
         target = self._image_rect()
         split_x = target.left() + target.width() * self._split
 
+        if self._zoom <= 0.0 and target.width() >= 1.0 and target.height() >= 1.0:
+            fit_sz = QSize(max(1, round(target.width())), max(1, round(target.height())))
+            before_src, after_src = self._ensure_fit_cache(fit_sz)
+        else:
+            before_src, after_src = self._before, self._after
+
         # Left side: Original (Before)
         painter.save()
         painter.setClipRect(QRectF(target.left(), target.top(), split_x - target.left(), target.height()))
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawPixmap(target, self._before, QRectF(self._before.rect()))
+        painter.drawPixmap(target, before_src, QRectF(before_src.rect()))
         painter.restore()
 
         # Right side: Upscaled (After)
         painter.save()
         painter.setClipRect(QRectF(split_x, target.top(), target.right() - split_x, target.height()))
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.drawPixmap(target, self._after, QRectF(self._after.rect()))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._zoom > 0.0)
+        painter.drawPixmap(target, after_src, QRectF(after_src.rect()))
         painter.restore()
 
         # Optional crop preview overlay

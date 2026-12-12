@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -47,6 +47,7 @@ class BatchDownloadDialog(QDialog):
         super().__init__(parent)
         self._config = config
         self._worker: DownloadWorker | None = None
+        self._emitted_in_run: set[Path] = set()
         self.setWindowTitle("Descarga por lote o URL directa (gallery-dl)")
         self.resize(780, 520)
         self._build_ui()
@@ -184,16 +185,21 @@ class BatchDownloadDialog(QDialog):
             custom_url=custom_url,
         )
 
+        self._emitted_in_run.clear()
         self.console.appendPlainText(f"=== Iniciando descarga en {dest_dir} ===")
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
 
         self._worker = DownloadWorker(job)
         self._worker.log_line.connect(self.console.appendPlainText)
-        self._worker.file_downloaded.connect(self.file_downloaded.emit)
+        self._worker.file_downloaded.connect(self._on_worker_file)
         self._worker.finished_job.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.start()
+
+    def _on_worker_file(self, path: Path) -> None:
+        self._emitted_in_run.add(path)
+        self.file_downloaded.emit(path)
 
     def _cancel_download(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -205,7 +211,9 @@ class BatchDownloadDialog(QDialog):
         count = len(result.new_files)
         self.console.appendPlainText(f"=== Fin: {count} archivo(s) nuevo(s) descargado(s) ===")
         for path in result.new_files:
-            self.file_downloaded.emit(path)
+            if path not in self._emitted_in_run:
+                self._emitted_in_run.add(path)
+                self.file_downloaded.emit(path)
         if not self.staging_chk.isChecked() and count > 0:
             self.wallpapers_changed.emit()
         self.status_message.emit(f"Lote gallery-dl finalizado: {count} archivo(s) nuevo(s).")
@@ -422,14 +430,17 @@ class DownloadTab(QWidget):
 
         icon = QIcon()
         if decode_now:
-            pix = QPixmap(str(path))
-            if not pix.isNull():
-                thumb = pix.scaled(
-                    QSize(128, 86),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            orig = reader.size()
+            if orig.isValid() and orig.width() > 0 and orig.height() > 0:
+                ratio = min(128 / orig.width(), 86 / orig.height())
+                reader.setScaledSize(
+                    QSize(max(1, int(orig.width() * ratio)), max(1, int(orig.height() * ratio)))
                 )
-                icon = QIcon(thumb)
+            img = reader.read()
+            if not img.isNull():
+                icon = QIcon(QPixmap.fromImage(img))
 
         short_name = path.name if len(path.name) <= 20 else f"{path.name[:17]}..."
         item = QListWidgetItem(icon, short_name)
