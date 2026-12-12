@@ -25,6 +25,7 @@ from kabe98.core.config import AppConfig
 from kabe98.core.search import SearchItem, SearchPage, SearchQuery
 from kabe98.gui.theme import mono_font
 from kabe98.gui.widgets.image_preview import ImagePreviewPanel
+from kabe98.gui.widgets.thumb_delegate import BottomCheckThumbDelegate
 from kabe98.gui.workers import (
     DirectDownloadWorker,
     PreviewImageWorker,
@@ -176,13 +177,14 @@ class ExplorePane(QWidget):
         self.results_list = QListWidget()
         self.results_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.results_list.setIconSize(QSize(160, 100))
-        self.results_list.setGridSize(QSize(176, 132))
+        self.results_list.setGridSize(QSize(176, 160))
         self.results_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.results_list.setMovement(QListWidget.Movement.Static)
         self.results_list.setWordWrap(True)
         self.results_list.setSpacing(6)
         self.results_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.results_list.setFont(mono_font(8))
+        self.results_list.setItemDelegate(BottomCheckThumbDelegate(self.results_list))
         self.results_list.currentItemChanged.connect(self._on_selection_changed)
         self.results_list.itemSelectionChanged.connect(self._sync_buttons)
         self.results_list.itemChanged.connect(lambda _item: self._sync_buttons())

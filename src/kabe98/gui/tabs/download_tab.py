@@ -33,6 +33,7 @@ from kabe98.core.image_ops import inspect_image
 from kabe98.gui.tabs.explore_pane import ExplorePane
 from kabe98.gui.theme import mono_font
 from kabe98.gui.widgets.image_preview import ImagePreviewPanel
+from kabe98.gui.widgets.thumb_delegate import BottomCheckThumbDelegate
 from kabe98.gui.workers import DownloadWorker, StagingThumbWorker
 
 
@@ -290,13 +291,14 @@ class DownloadTab(QWidget):
         self.files_list = QListWidget()
         self.files_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.files_list.setIconSize(QSize(128, 86))
-        self.files_list.setGridSize(QSize(144, 114))
+        self.files_list.setGridSize(QSize(144, 146))
         self.files_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.files_list.setMovement(QListWidget.Movement.Static)
         self.files_list.setWordWrap(True)
         self.files_list.setSpacing(4)
         self.files_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.files_list.setFont(mono_font(8))
+        self.files_list.setItemDelegate(BottomCheckThumbDelegate(self.files_list))
         self.files_list.currentItemChanged.connect(self._on_item_selected)
         self.files_list.itemSelectionChanged.connect(self._sync_action_buttons)
         self.files_list.itemChanged.connect(lambda _item: self._sync_action_buttons())
