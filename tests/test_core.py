@@ -438,6 +438,17 @@ def test_wallhaven_params_always_sfw_and_apply_filters() -> None:
     assert params["ratios"] == "landscape"
     assert params["page"] == "2"
 
+    # Searching with default sorting="toplist" must use all-time "favorites" (not 1M toplist)
+    q_classic = SearchQuery(source="wallhaven", query="Subarashiki Hibi", sorting="toplist")
+    p_classic = build_wallhaven_params(q_classic)
+    assert p_classic["sorting"] == "favorites"
+    assert "topRange" not in p_classic
+
+    # Browsing without query keeps monthly toplist
+    p_browse = build_wallhaven_params(SearchQuery(source="wallhaven", query="", sorting="toplist"))
+    assert p_browse["sorting"] == "toplist"
+    assert p_browse["topRange"] == "1M"
+
 
 def test_konachan_search_tags_always_safe_and_parse_res() -> None:
     q = SearchQuery(source="konachan", query="night, sky", sorting="toplist")

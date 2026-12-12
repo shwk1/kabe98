@@ -131,18 +131,21 @@ def parse_min_resolution(min_resolution: str) -> tuple[int, int]:
 def build_wallhaven_params(query: SearchQuery) -> dict[str, str]:
     sorting = (
         query.sorting
-        if query.sorting in ("relevance", "toplist", "date_added", "random")
+        if query.sorting in ("relevance", "toplist", "favorites", "date_added", "random")
         else "toplist"
     )
+    q_clean = query.query.strip()
+    # Wallhaven's toplist always restricts to topRange (default 1M), hiding older titles when searching
+    effective_sorting = "favorites" if (q_clean and sorting == "toplist") else sorting
     params: dict[str, str] = {
         "purity": "100",  # Strictly SFW
         "categories": WALLHAVEN_CATEGORIES.get(query.category, "111"),
-        "sorting": sorting,
+        "sorting": effective_sorting,
         "page": str(max(1, int(query.page))),
     }
-    if query.query.strip():
-        params["q"] = query.query.strip()
-    elif sorting == "toplist":
+    if q_clean:
+        params["q"] = q_clean
+    elif effective_sorting == "toplist":
         params["topRange"] = "1M"
     if query.min_resolution.strip():
         params["atleast"] = query.min_resolution.strip()
