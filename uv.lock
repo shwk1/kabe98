@@ -192,7 +192,7 @@ wheels = [
 
 [[package]]
 name = "kabe98"
-version = "1.1.0"
+version = "1.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

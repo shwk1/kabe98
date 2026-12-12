@@ -1,4 +1,4 @@
-# kabe98 — Neo-Win98 Wallpaper Studio `v1.1 "Ñio"`
+# kabe98 — Neo-Win98 Wallpaper Studio `v1.1.2 "Ñio"`
 
 **kabe98** es una app de escritorio para **NixOS** y **KDE Plasma 6** con estética **Neo-Win98** (`Win98Classic` y `Win98Dark`). Permite buscar fondos de pantalla SFW de cualquier tema (paisajes, fotografía, videojuegos, arte, minimalismo o anime), escalarlos en GPU (**PyTorch CUDA** + **Spandrel**), compararlos antes y después, y gestionar `~/Pictures/Wallpapers`.
 
