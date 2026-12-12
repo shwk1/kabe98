@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import shutil
+import stat
 import subprocess
 import threading
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from .config import IMAGE_EXTENSIONS
+
+MAX_ZIP_FILES = 200
+MAX_ZIP_SINGLE_BYTES = 50 * 1024 * 1024  # 50 MiB per extracted image
+MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB total extracted per ZIP
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,27 @@ class DownloadResult:
     cancelled: bool = False
 
 
+def validate_http_url(url: str) -> str:
+    """Ensure URL is a valid http(s) URL and cannot be interpreted as a CLI flag."""
+    clean = url.strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError(f"URL inválida o insegura: {url!r}")
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Solo se permiten URLs http:// o https:// válidas: {url!r}")
+    return clean
+
+
+def _sanitize_konachan_tag(tag: str) -> str | None:
+    clean = tag.strip()
+    if not clean:
+        return None
+    # Prevent overriding the forced SFW rating:safe filter
+    if clean.lower().startswith("rating:"):
+        return None
+    return quote(clean, safe="()!_-")
+
+
 def build_konachan_url(
     tag: str | None,
     *,
@@ -43,12 +69,15 @@ def build_konachan_url(
 ) -> str:
     """Build a strictly SFW konachan.net URL with optional tag, order:id, and date range."""
     parts: list[str] = ["rating:safe"]
-    if tag and tag.strip():
-        parts.append(quote(tag.strip(), safe="()!_-"))
+    if tag:
+        safe_tag = _sanitize_konachan_tag(tag)
+        if safe_tag:
+            parts.append(safe_tag)
     if order_historic:
         parts.append("order:id")
     if date_range and date_range.strip():
-        parts.append(f"date:{date_range.strip()}")
+        safe_date = quote(date_range.strip(), safe=".-")
+        parts.append(f"date:{safe_date}")
     query = "+".join(parts)
     return f"https://konachan.net/post?tags={query}"
 
@@ -63,6 +92,7 @@ def build_gallery_dl_cmd(
     sleep_request: float,
     archive_db: Path | None,
 ) -> list[str]:
+    safe_url = validate_http_url(url)
     binary = shutil.which("gallery-dl")
     if not binary:
         raise FileNotFoundError(
@@ -77,6 +107,7 @@ def build_gallery_dl_cmd(
 
     cmd: list[str] = [
         binary,
+        "--ignore-config",
         "--range",
         f"1-{max(1, int(limit))}",
         "--sleep-request",
@@ -94,7 +125,8 @@ def build_gallery_dl_cmd(
             f"base-directory={dest_dir}",
             "-o",
             "directory=[]",
-            url,
+            "--",
+            safe_url,
         ]
     )
     return cmd
@@ -118,12 +150,13 @@ def run_download_job(
     cancel_event: threading.Event | None = None,
 ) -> DownloadResult:
     job.dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = job.dest_dir.resolve()
     before = _snapshot_images(job.dest_dir)
     emitted: set[Path] = set()
 
     urls: list[tuple[str, str]] = []
     if job.custom_url and job.custom_url.strip():
-        urls.append(("URL", job.custom_url.strip()))
+        urls.append(("URL", validate_http_url(job.custom_url)))
     elif job.tags:
         for tag in job.tags:
             clean = tag.strip()
@@ -163,8 +196,6 @@ def run_download_job(
         if log_cb:
             log_cb(f">>> [{label}] {url}")
 
-        # When archive_db is enabled, widen gallery-dl's scan range so already-archived
-        # items are skipped and we still fetch up to limit_per_query *new* files.
         scan_limit = (
             max(job.limit_per_query * 20, 200)
             if job.archive_db is not None
@@ -187,56 +218,61 @@ def run_download_job(
             text=True,
             bufsize=1,
         )
-        assert proc.stdout is not None
         new_in_query = 0
         reached_limit = False
 
-        for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    if log_cb:
+                        log_cb("[CANCELADO] Descarga detenida por el usuario.")
+                    break
+                stripped = line.rstrip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    skipped_total += 1
+                    if log_cb:
+                        log_cb(stripped)
+                    continue
+                if log_cb:
+                    log_cb(stripped)
+                candidate = Path(stripped.lstrip("* ").strip())
+                try:
+                    resolved_cand = candidate.resolve()
+                    in_dest = resolved_cand.is_relative_to(dest_root)
+                except OSError:
+                    in_dest = False
+                if (
+                    in_dest
+                    and candidate.suffix.lower() in IMAGE_EXTENSIONS
+                    and candidate.is_file()
+                    and candidate not in emitted
+                ):
+                    emitted.add(candidate)
+                    new_in_query += 1
+                    if file_cb:
+                        file_cb(candidate)
+                    if new_in_query >= job.limit_per_query:
+                        reached_limit = True
+                        break
+        finally:
+            if proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                cancelled = True
-                if log_cb:
-                    log_cb("[CANCELADO] Descarga detenida por el usuario.")
-                break
-            stripped = line.rstrip()
-            if not stripped:
-                continue
-            if stripped.startswith("#"):
-                skipped_total += 1
-                if log_cb:
-                    log_cb(stripped)
-                continue
-            if log_cb:
-                log_cb(stripped)
-            candidate = Path(stripped.lstrip("* ").strip())
-            if (
-                candidate.suffix.lower() in IMAGE_EXTENSIONS
-                and candidate.is_file()
-                and candidate not in emitted
-            ):
-                emitted.add(candidate)
-                new_in_query += 1
-                if file_cb:
-                    file_cb(candidate)
-                if new_in_query >= job.limit_per_query:
-                    reached_limit = True
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    break
+                    proc.wait(timeout=3)
 
         if cancelled:
             break
         if reached_limit:
             last_rc = 0
         else:
-            last_rc = proc.wait()
+            last_rc = proc.returncode or 0
             if last_rc != 0 and log_cb:
                 log_cb(f"[AVISO] gallery-dl finalizó con código {last_rc} para '{label}'.")
 
@@ -279,30 +315,72 @@ def collect_local_images(paths: list[Path], extract_dir: Path | None = None) -> 
     return found
 
 
-def extract_zip_images(zip_path: Path, dest_root: Path) -> list[Path]:
-    """Safely extract image files from a ZIP pack (blocks path traversal)."""
+def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
+    mode = member.external_attr >> 16
+    return stat.S_ISLNK(mode)
+
+
+def extract_zip_images(
+    zip_path: Path,
+    dest_root: Path,
+    *,
+    max_files: int = MAX_ZIP_FILES,
+    max_single_bytes: int = MAX_ZIP_SINGLE_BYTES,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+) -> list[Path]:
+    """Safely extract image files from a ZIP pack (blocks path traversal, symlinks, and ZIP bombs)."""
     target_dir = dest_root / zip_path.stem
     target_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
+    total_written = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for member in zf.infolist():
-            if member.is_dir():
+            if member.is_dir() or _is_zip_symlink(member):
                 continue
             member_path = Path(member.filename)
             if member_path.suffix.lower() not in IMAGE_EXTENSIONS:
                 continue
-            # Flatten safely by basename to avoid zip-slip / path traversal
             safe_name = member_path.name
             if not safe_name or safe_name in (".", ".."):
                 continue
+            if len(extracted) >= max_files:
+                raise ValueError(
+                    f"El archivo ZIP supera el límite seguro de {max_files} imágenes."
+                )
+            if member.file_size > max_single_bytes:
+                raise ValueError(
+                    f"Imagen dentro del ZIP supera el límite de {max_single_bytes // (1024*1024)} MB: {safe_name}"
+                )
+
             out_path = target_dir / safe_name
             counter = 1
             while out_path.exists():
                 out_path = target_dir / f"{member_path.stem}_{counter}{member_path.suffix}"
                 counter += 1
-            with zf.open(member, "r") as src, out_path.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+
+            written_this = 0
+            try:
+                with zf.open(member, "r") as src, out_path.open("wb") as dst:
+                    while True:
+                        chunk = src.read(64 * 1024)
+                        if not chunk:
+                            break
+                        written_this += len(chunk)
+                        total_written += len(chunk)
+                        if written_this > max_single_bytes:
+                            raise ValueError(
+                                f"Tamaño real descomprimido excede el límite ({safe_name})."
+                            )
+                        if total_written > max_total_bytes:
+                            raise ValueError(
+                                f"ZIP bomb detectado: el total descomprimido supera {max_total_bytes // (1024*1024)} MB."
+                            )
+                        dst.write(chunk)
+            except Exception:
+                out_path.unlink(missing_ok=True)
+                raise
+
             extracted.append(out_path)
 
     return extracted

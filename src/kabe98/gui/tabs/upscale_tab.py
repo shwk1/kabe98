@@ -37,6 +37,7 @@ from kabe98.gui.workers import ModelDownloadWorker, UpscaleBatchWorker
 class UpscaleTab(QWidget):
     result_ready = Signal(object)  # UpscaleResult
     open_compare_requested = Signal()
+    gpu_activity_changed = Signal()
 
     def __init__(
         self,
@@ -85,7 +86,7 @@ class UpscaleTab(QWidget):
         refresh_models_btn.setToolTip("Reescanear carpeta de modelos")
         refresh_models_btn.clicked.connect(self.refresh_models)
         model_row.addWidget(refresh_models_btn)
-        model_form.addRow("Modelo anime:", model_row)
+        model_form.addRow("Modelo GPU:", model_row)
 
         self.model_desc_lbl = QLabel("")
         model_form.addRow("Info:", self.model_desc_lbl)
@@ -102,16 +103,19 @@ class UpscaleTab(QWidget):
         self.format_combo = QComboBox()
         self.format_combo.addItems(["png", "webp", "jpg"])
         self.format_combo.setCurrentText(self._config.output_format)
+        self.format_combo.currentTextChanged.connect(self._persist_settings)
         opts_form.addRow("Formato salida:", self.format_combo)
 
         self.tile_spin = QSpinBox()
         self.tile_spin.setRange(128, 1024)
         self.tile_spin.setSingleStep(128)
         self.tile_spin.setValue(self._config.default_tile_size)
+        self.tile_spin.valueChanged.connect(self._persist_settings)
         opts_form.addRow("Tile VRAM (px):", self.tile_spin)
 
         self.fp16_chk = QCheckBox("Usar FP16 en GPU (recomendado)")
         self.fp16_chk.setChecked(self._config.use_fp16)
+        self.fp16_chk.toggled.connect(self._persist_settings)
         opts_form.addRow(self.fp16_chk)
 
         top_layout.addLayout(model_form, 3)
@@ -177,19 +181,28 @@ class UpscaleTab(QWidget):
         root.addLayout(prog_row)
 
     def refresh_models(self) -> None:
-        current_id = self.model_combo.currentData()
+        current_id = self.model_combo.currentData() or self._config.last_model_id
         self._models = list_models(self._config.models_dir)
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         for m in self._models:
             tag = "[Instalado]" if m.is_installed else f"[Descargar ~{m.spec.size_hint_mb} MB]"
-            self.model_combo.addItem(f"{m.spec.name} {tag}", m.spec.id)
+            self.model_combo.addItem(f"{m.spec.category_badge} {m.spec.name} {tag}", m.spec.id)
         if current_id:
             idx = self.model_combo.findData(current_id)
             if idx >= 0:
                 self.model_combo.setCurrentIndex(idx)
         self.model_combo.blockSignals(False)
         self._on_model_changed()
+
+    def _persist_settings(self) -> None:
+        self._config.output_format = self.format_combo.currentText()
+        self._config.default_tile_size = self.tile_spin.value()
+        self._config.use_fp16 = self.fp16_chk.isChecked()
+        mid = self.model_combo.currentData()
+        if isinstance(mid, str):
+            self._config.last_model_id = mid
+        self._config.save()
 
     def _selected_model(self) -> InstalledModel | None:
         mid = self.model_combo.currentData()
@@ -302,20 +315,35 @@ class UpscaleTab(QWidget):
             QMessageBox.warning(
                 self,
                 "Modelo no instalado",
-                "Primero haz clic en «Descargar modelo» o coloca un archivo .pth/.safetensors en la carpeta de modelos.",
+                "Primero haz clic en «Descargar modelo» o coloca un archivo .safetensors/.pth en la carpeta de modelos.",
             )
             return
 
+        if m.spec.requires_pickle_confirmation:
+            reply = QMessageBox.warning(
+                self,
+                "Confirmar modelo .pth local",
+                f"El modelo local '{m.spec.filename}' usa formato .pth (pickle) sin SHA-256 verificado.\n"
+                "Solo cárgalo si confías en su origen (se recomienda usar .safetensors).\n\n"
+                "¿Deseas cargarlo de todos modos?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._persist_settings()
         target_size = (
             self._monitor_size
             if self.scale_mode_combo.currentData() == "monitor"
             else None
         )
-        self._engine._use_fp16 = self.fp16_chk.isChecked()
+        self._engine.set_fp16(self.fp16_chk.isChecked())
 
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.setValue(0)
+        self.gpu_activity_changed.emit()
 
         self._batch_worker = UpscaleBatchWorker(
             self._engine,
@@ -366,6 +394,7 @@ class UpscaleTab(QWidget):
     def _on_batch_finished(self, cancelled: bool) -> None:
         self.start_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
+        self.gpu_activity_changed.emit()
         self.status_lbl.setText(
             "Lote cancelado." if cancelled else "Lote finalizado. Revisa los resultados en el Comparador."
         )

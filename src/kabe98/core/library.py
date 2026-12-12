@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from datetime import datetime
@@ -11,7 +12,7 @@ from urllib.parse import quote
 from PIL import Image
 
 from .config import IMAGE_EXTENSIONS
-from .image_ops import ImageInfo, inspect_image, save_image
+from .image_ops import ImageInfo, inspect_image, normalize_output_format, save_image
 
 
 def list_wallpapers(wallpapers_dir: Path) -> list[ImageInfo]:
@@ -55,16 +56,23 @@ def approve_to_wallpapers(
     quality: int = 95,
 ) -> Path:
     """Save an approved image directly into wallpapers_dir (flat, no subdirs)."""
+    fmt_clean = normalize_output_format(fmt)
     wallpapers_dir.mkdir(parents=True, exist_ok=True)
-    ext = ".jpg" if fmt.lower() in ("jpg", "jpeg") else f".{fmt.lower()}"
+    ext = f".{fmt_clean}"
     dest = unique_dest_path(wallpapers_dir, stem, ext)
     if isinstance(image, Path):
         if image.suffix.lower() == ext:
             shutil.copy2(image, dest)
             return dest
         with Image.open(image) as pil_img:
-            return save_image(pil_img, dest, fmt=fmt, quality=quality)
-    return save_image(image, dest, fmt=fmt, quality=quality)
+            return save_image(pil_img, dest, fmt=fmt_clean, quality=quality)
+    return save_image(image, dest, fmt=fmt_clean, quality=quality)
+
+
+def _xdg_trash_root() -> Path:
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "Trash"
 
 
 def trash_wallpaper(path: Path) -> Path:
@@ -73,7 +81,7 @@ def trash_wallpaper(path: Path) -> Path:
         raise PermissionError(
             f"Archivo protegido por NixOS/Home Manager (symlink a /nix/store): {path.name}"
         )
-    trash_root = Path.home() / ".local" / "share" / "Trash"
+    trash_root = _xdg_trash_root()
     files_dir = trash_root / "files"
     info_dir = trash_root / "info"
     files_dir.mkdir(parents=True, exist_ok=True)
@@ -81,17 +89,20 @@ def trash_wallpaper(path: Path) -> Path:
 
     target = files_dir / path.name
     counter = 1
-    while target.exists():
+    while target.exists() or target.is_symlink():
         target = files_dir / f"{path.stem}_{counter}{path.suffix}"
         counter += 1
+
+    # Record original path (do not dereference user symlinks) and move before writing .trashinfo
+    orig_path = path if path.is_symlink() else path.resolve()
+    shutil.move(str(path), str(target))
 
     info_file = info_dir / f"{target.name}.trashinfo"
     deleted_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     info_file.write_text(
-        f"[Trash Info]\nPath={quote(str(path.resolve()))}\nDeletionDate={deleted_at}\n",
+        f"[Trash Info]\nPath={quote(str(orig_path))}\nDeletionDate={deleted_at}\n",
         encoding="utf-8",
     )
-    shutil.move(str(path), str(target))
     return target
 
 
@@ -104,7 +115,7 @@ def apply_plasma_wallpaper(path: Path) -> tuple[bool, str]:
             "plasma-apply-wallpaperimage no está en PATH (tu plugin org.nixos.neowin98.wallpaper rotará automáticamente desde ~/Pictures/Wallpapers).",
         )
     proc = subprocess.run(
-        [tool, str(path.resolve())],
+        [tool, "--", str(path.resolve())],
         capture_output=True,
         text=True,
         timeout=10,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap, QResizeEvent
+from PySide6.QtGui import QIcon, QImage, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -35,8 +36,9 @@ from kabe98.core.config import (
 )
 from kabe98.core.downloader import DownloadJob, DownloadResult
 from kabe98.core.image_ops import inspect_image
+from kabe98.gui.tabs.explore_pane import ExplorePane
 from kabe98.gui.theme import mono_font
-from kabe98.gui.workers import DownloadWorker
+from kabe98.gui.workers import DownloadWorker, StagingThumbWorker
 
 
 class DownloadTab(QWidget):
@@ -47,41 +49,60 @@ class DownloadTab(QWidget):
         super().__init__(parent)
         self._config = config
         self._worker: DownloadWorker | None = None
+        self._staging_worker: StagingThumbWorker | None = None
         self._downloaded_files: list[Path] = []
+        self._path_to_item: dict[Path, QListWidgetItem] = {}
         self._preview_pixmap: QPixmap | None = None
         self._build_ui()
         self._load_existing_staging()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+
+        self.mode_tabs = QTabWidget()
+        outer.addWidget(self.mode_tabs)
+
+        # Sub-tab 1: Global interactive explorer (Wallhaven + Konachan SFW)
+        self.explore_pane = ExplorePane(self._config)
+        self.explore_pane.send_to_upscale.connect(self.send_to_upscale.emit)
+        self.explore_pane.wallpapers_changed.connect(self.wallpapers_changed.emit)
+        self.explore_pane.staging_added.connect(self._on_explore_staging_added)
+        self.mode_tabs.addTab(self.explore_pane, "Explorar y Buscar (Wallhaven / Konachan)")
+
+        # Sub-tab 2: Batch / direct URL via gallery-dl + staging tray
+        batch_widget = QWidget()
+        root = QVBoxLayout(batch_widget)
         root.setSpacing(8)
 
         # Top configuration panel
-        cfg_box = QGroupBox("Descarga SFW (Konachan / gallery-dl)")
+        cfg_box = QGroupBox("Descarga por lote o URL directa (gallery-dl)")
         cfg_layout = QHBoxLayout(cfg_box)
 
         left_form = QFormLayout()
         self.preset_combo = QComboBox()
-        self.preset_combo.addItem("Franquicias clásicas 2000s (lista curada)", "classics")
-        self.preset_combo.addItem("Lote histórico 2007–2009 (order:id)", "historic")
+        self.preset_combo.addItem("URL directa (Wallhaven / archive.org / gallery-dl)", "custom_url")
         self.preset_combo.addItem("Tags personalizados (Konachan SFW)", "custom_tags")
-        self.preset_combo.addItem("URL personalizada (Konachan / archive.org)", "custom_url")
+        self.preset_combo.addItem("Preset opcional: Franquicias anime 2000s", "classics")
+        self.preset_combo.addItem("Preset opcional: Histórico anime 2007–2009", "historic")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         left_form.addRow("Modo / Preset:", self.preset_combo)
 
-        self.tags_edit = QLineEdit(", ".join(CLASSIC_2000S_TAGS))
-        self.tags_edit.setPlaceholderText("kanon, chobits, clannad, os-tan...")
+        self.tags_edit = QLineEdit("")
+        self.tags_edit.setPlaceholderText("ej: landscape, night, sky, cyberpunk...")
+        self.tags_edit.setEnabled(False)
         left_form.addRow("Tags (coma):", self.tags_edit)
 
         self.date_edit = QLineEdit("")
         self.date_edit.setPlaceholderText("Opcional, ej: 2007-01-01..2009-12-31")
+        self.date_edit.setEnabled(False)
         left_form.addRow("Rango fechas:", self.date_edit)
 
         self.url_edit = QLineEdit("")
         self.url_edit.setPlaceholderText(
-            "https://konachan.net/post?tags=... o https://archive.org/details/..."
+            "https://wallhaven.cc/search?q=... | https://archive.org/details/... | cualquier galería"
         )
-        self.url_edit.setEnabled(False)
+        self.url_edit.setEnabled(True)
         left_form.addRow("URL directa:", self.url_edit)
 
         right_form = QFormLayout()
@@ -232,6 +253,12 @@ class DownloadTab(QWidget):
         splitter.setStretchFactor(1, 3)
         root.addWidget(splitter, 1)
 
+        self.mode_tabs.addTab(batch_widget, "Lote / URL directa y Bandeja")
+
+    def _on_explore_staging_added(self, paths: list[Path]) -> None:
+        for p in paths:
+            self._add_downloaded_file(p, auto_preview=False)
+
     def _on_preset_changed(self) -> None:
         mode = self.preset_combo.currentData()
         if mode == "classics":
@@ -330,35 +357,56 @@ class DownloadTab(QWidget):
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
+        if not existing:
+            return
         for path in existing:
-            self._add_downloaded_file(path, auto_preview=False)
-        if existing:
-            self.console.appendPlainText(
-                f"[INFO] {len(existing)} imagen(es) pendiente(s) cargada(s) desde la bandeja staging."
-            )
+            self._add_downloaded_file(path, auto_preview=False, decode_now=False, update_header=False)
+        self._sync_action_buttons()
+        self.console.appendPlainText(
+            f"[INFO] {len(existing)} imagen(es) pendiente(s) cargada(s) desde la bandeja staging."
+        )
+        # Decode thumbnails asynchronously off the UI thread
+        self._staging_worker = StagingThumbWorker(existing)
+        self._staging_worker.thumb_ready.connect(self._on_staging_thumb_ready)
+        self._staging_worker.start()
 
-    def _add_downloaded_file(self, path: Path, *, auto_preview: bool = False) -> None:
+    def _on_staging_thumb_ready(self, path: Path, img: QImage) -> None:
+        item = self._path_to_item.get(path)
+        if item is not None and not img.isNull():
+            item.setIcon(QIcon(QPixmap.fromImage(img)))
+
+    def _add_downloaded_file(
+        self,
+        path: Path,
+        *,
+        auto_preview: bool = False,
+        decode_now: bool = True,
+        update_header: bool = True,
+    ) -> None:
         if path in self._downloaded_files or not path.is_file():
             return
         self._downloaded_files.append(path)
 
-        pix = QPixmap(str(path))
         icon = QIcon()
-        if not pix.isNull():
-            thumb = pix.scaled(
-                QSize(128, 86),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            icon = QIcon(thumb)
+        if decode_now:
+            pix = QPixmap(str(path))
+            if not pix.isNull():
+                thumb = pix.scaled(
+                    QSize(128, 86),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                icon = QIcon(thumb)
 
         short_name = path.name if len(path.name) <= 20 else f"{path.name[:17]}..."
         item = QListWidgetItem(icon, short_name)
         item.setToolTip(path.name)
         item.setData(Qt.ItemDataRole.UserRole, str(path))
         self.files_list.addItem(item)
+        self._path_to_item[path] = item
 
-        self._sync_action_buttons()
+        if update_header:
+            self._sync_action_buttons()
         if auto_preview or self.files_list.count() == 1:
             self.files_list.setCurrentItem(item)
             self.files_list.scrollToItem(item)

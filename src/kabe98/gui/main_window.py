@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,7 +37,6 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_tabs()
         self._build_status_bar()
-        self._start_telemetry_timer()
 
     @staticmethod
     def _detect_monitor_size() -> tuple[int, int]:
@@ -93,7 +92,7 @@ class MainWindow(QMainWindow):
         self.compare_tab = CompareTab(self._config)
         self.library_tab = LibraryTab(self._config)
 
-        self.tabs.addTab(self.download_tab, "1. Descargar (SFW)")
+        self.tabs.addTab(self.download_tab, "1. Explorar / Descargar")
         self.tabs.addTab(self.upscale_tab, "2. Escalar (GPU)")
         self.tabs.addTab(self.compare_tab, "3. Comparar / Aprobar")
         self.tabs.addTab(self.library_tab, "4. Colección")
@@ -103,6 +102,7 @@ class MainWindow(QMainWindow):
         self.download_tab.wallpapers_changed.connect(self.library_tab.refresh)
 
         self.upscale_tab.result_ready.connect(self._on_upscale_ready)
+        self.upscale_tab.gpu_activity_changed.connect(self._refresh_gpu_status)
         self.upscale_tab.open_compare_requested.connect(
             lambda: self.tabs.setCurrentWidget(self.compare_tab)
         )
@@ -128,15 +128,11 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self.count_lbl)
         self._refresh_gpu_status()
 
-    def _start_telemetry_timer(self) -> None:
-        self._timer = QTimer(self)
-        self._timer.setInterval(3000)
-        self._timer.timeout.connect(self._refresh_gpu_status)
-        self._timer.start()
-
     def _refresh_gpu_status(self) -> None:
-        st = query_gpu_status()
-        if st.available:
+        st = query_gpu_status(allow_init=False)
+        if not st.initialized:
+            self.gpu_lbl.setText(" GPU: En espera (0 MiB VRAM — carga CUDA al escalar) ")
+        elif st.available:
             self.gpu_lbl.setText(
                 f" GPU: {st.name} (CUDA {st.cuda_version}) | VRAM: {st.used_vram_mb}/{st.total_vram_mb} MiB "
             )
@@ -155,17 +151,19 @@ class MainWindow(QMainWindow):
         self.count_lbl.setText(f" Wallpapers: {count} ")
 
     def _switch_theme(self, mode: str) -> None:
+        self._config.theme_mode = mode
+        self._config.save()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             apply_neo_win98_theme(app, mode=mode)
 
     def _show_about(self) -> None:
-        st = query_gpu_status()
+        st = query_gpu_status(allow_init=False)
         QMessageBox.about(
             self,
             "Acerca de kabe98",
             f"<b>kabe98 v{__version__}</b><br>"
-            "Descarga SFW (Konachan / archive.org) y Upscaling GPU para fondos anime 2000s.<br><br>"
+            "Buscador SFW (Wallhaven, Konachan, archive.org / gallery-dl) y Upscaling GPU para cualquier fondo de pantalla.<br><br>"
             f"<b>Estética:</b> Neo-Win98 (Win98Classic / Win98Dark)<br>"
             f"<b>GPU:</b> {st.name}<br>"
             f"<b>Destino:</b> {self._config.wallpapers_dir}",

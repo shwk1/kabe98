@@ -1,4 +1,4 @@
-"""Image inspection, proportional scaling, and optional manual crop helpers."""
+"""Image inspection, formatting helpers, proportional scaling, and manual crop."""
 
 from __future__ import annotations
 
@@ -7,6 +7,40 @@ from math import gcd
 from pathlib import Path
 
 from PIL import Image
+
+from .config import VALID_OUTPUT_FORMATS
+
+
+def format_aspect_label(width: int, height: int) -> str:
+    if width <= 0 or height <= 0:
+        return "?"
+    g = gcd(width, height)
+    rw, rh = width // g, height // g
+    ratio = width / height
+    if abs(ratio - 16 / 9) < 0.03:
+        return "16:9"
+    if abs(ratio - 16 / 10) < 0.03:
+        return "16:10"
+    if abs(ratio - 4 / 3) < 0.03:
+        return "4:3"
+    if abs(ratio - 5 / 4) < 0.03:
+        return "5:4"
+    if abs(ratio - 21 / 9) < 0.05:
+        return "21:9"
+    if rw > 32 or rh > 32:
+        return f"{ratio:.2f}:1"
+    return f"{rw}:{rh}"
+
+
+def format_size_human(size_bytes: int) -> str:
+    if size_bytes < 0:
+        return "?"
+    b = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024.0 or unit == "GB":
+            return f"{b:.1f} {unit}" if unit != "B" else f"{int(b)} B"
+        b /= 1024.0
+    return f"{size_bytes} B"
 
 
 @dataclass(frozen=True)
@@ -21,33 +55,11 @@ class ImageInfo:
 
     @property
     def aspect_label(self) -> str:
-        if self.width <= 0 or self.height <= 0:
-            return "?"
-        g = gcd(self.width, self.height)
-        rw, rh = self.width // g, self.height // g
-        ratio = self.width / self.height
-        if abs(ratio - 16 / 9) < 0.03:
-            return "16:9"
-        if abs(ratio - 16 / 10) < 0.03:
-            return "16:10"
-        if abs(ratio - 4 / 3) < 0.03:
-            return "4:3"
-        if abs(ratio - 5 / 4) < 0.03:
-            return "5:4"
-        if abs(ratio - 21 / 9) < 0.05:
-            return "21:9"
-        if rw > 32 or rh > 32:
-            return f"{ratio:.2f}:1"
-        return f"{rw}:{rh}"
+        return format_aspect_label(self.width, self.height)
 
     @property
     def size_human(self) -> str:
-        b = float(self.size_bytes)
-        for unit in ("B", "KB", "MB", "GB"):
-            if b < 1024.0 or unit == "GB":
-                return f"{b:.1f} {unit}" if unit != "B" else f"{int(b)} B"
-            b /= 1024.0
-        return f"{self.size_bytes} B"
+        return format_size_human(self.size_bytes)
 
     @property
     def is_low_res(self) -> bool:
@@ -126,14 +138,21 @@ def compute_aspect_crop_box(
     if abs(current - target_aspect) < 1e-3:
         return (0.0, 0.0, 1.0, 1.0)
     if current > target_aspect:
-        # Image is wider than target: crop horizontally
         crop_w = target_aspect / current
         x0 = (1.0 - crop_w) * max(0.0, min(1.0, anchor_x))
         return (x0, 0.0, x0 + crop_w, 1.0)
-    # Image is taller than target (e.g. 4:3 -> 16:9): crop vertically
     crop_h = current / target_aspect
     y0 = (1.0 - crop_h) * max(0.0, min(1.0, anchor_y))
     return (0.0, y0, 1.0, y0 + crop_h)
+
+
+def normalize_output_format(fmt: str) -> str:
+    low = fmt.lower().strip()
+    if low == "jpeg":
+        return "jpg"
+    if low not in VALID_OUTPUT_FORMATS:
+        raise ValueError(f"Formato de salida no permitido: {fmt!r}")
+    return low
 
 
 def save_image(
@@ -143,12 +162,12 @@ def save_image(
     fmt: str = "png",
     quality: int = 95,
 ) -> Path:
+    fmt_clean = normalize_output_format(fmt)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    fmt_low = fmt.lower()
-    if fmt_low in ("jpg", "jpeg"):
+    if fmt_clean == "jpg":
         rgb = img.convert("RGB")
         rgb.save(dest, format="JPEG", quality=quality, subsampling=0)
-    elif fmt_low == "webp":
+    elif fmt_clean == "webp":
         img.save(dest, format="WEBP", quality=quality, method=5)
     else:
         img.save(dest, format="PNG", compress_level=4)

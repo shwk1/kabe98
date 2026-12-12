@@ -1,19 +1,22 @@
-"""PyTorch CUDA + Spandrel GPU upscaling engine with tiled inference for 12 GB VRAM."""
+"""Lazy-loaded PyTorch CUDA + Spandrel GPU upscaling engine with uint8 tiled transfer."""
 
 from __future__ import annotations
 
 import math
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-import torch
 from PIL import Image
-from spandrel import ImageModelDescriptor, ModelLoader
 
-from .image_ops import compute_proportional_target, save_image
+from .image_ops import compute_proportional_target, normalize_output_format, save_image
+from .models import MODEL_EXTENSIONS, expected_sha256_for_model, verify_file_sha256
+
+MAX_OUTPUT_PIXELS = 120_000_000  # ~120 MP safety cap (~360 MiB uint8 RGB)
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class GpuStatus:
     free_vram_mb: int
     used_vram_mb: int
     cuda_version: str
+    initialized: bool = True
 
 
 @dataclass(frozen=True)
@@ -37,7 +41,21 @@ class UpscaleResult:
     elapsed_sec: float
 
 
-def query_gpu_status() -> GpuStatus:
+def query_gpu_status(*, allow_init: bool = True) -> GpuStatus:
+    """Query CUDA GPU status. When allow_init=False, avoids loading torch/CUDA if idle."""
+    if not allow_init and "torch" not in sys.modules:
+        return GpuStatus(
+            available=True,
+            name="GPU en espera (carga al escalar)",
+            total_vram_mb=0,
+            free_vram_mb=0,
+            used_vram_mb=0,
+            cuda_version="lazy",
+            initialized=False,
+        )
+
+    import torch
+
     if not torch.cuda.is_available():
         return GpuStatus(
             available=False,
@@ -46,6 +64,7 @@ def query_gpu_status() -> GpuStatus:
             free_vram_mb=0,
             used_vram_mb=0,
             cuda_version=torch.version.cuda or "none",
+            initialized=True,
         )
     idx = torch.cuda.current_device()
     name = torch.cuda.get_device_name(idx)
@@ -59,41 +78,75 @@ def query_gpu_status() -> GpuStatus:
         free_vram_mb=free_mb,
         used_vram_mb=max(0, total_mb - free_mb),
         cuda_version=torch.version.cuda or "?",
+        initialized=True,
     )
 
 
 class UpscaleEngine:
-    """Loads Spandrel models on CUDA and runs seamless tiled upscaling."""
+    """Lazily loads PyTorch/Spandrel models on CUDA and runs tiled uint8 upscaling."""
 
     def __init__(self, *, use_fp16: bool = True) -> None:
-        self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self._use_fp16 = use_fp16 and self._device.type == "cuda"
+        self._device: Any = None
+        self._want_fp16 = bool(use_fp16)
         self._loaded_path: Path | None = None
-        self._descriptor: ImageModelDescriptor | None = None
+        self._descriptor: Any = None
         self._model_fp16: bool = False
 
-    @property
-    def device(self) -> torch.device:
+    def _ensure_device(self) -> Any:
+        if self._device is None:
+            import torch
+
+            self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         return self._device
+
+    def set_fp16(self, enabled: bool) -> None:
+        """Update FP16 preference and reload/convert any cached model if precision changed."""
+        new_val = bool(enabled)
+        if new_val == self._want_fp16:
+            return
+        self._want_fp16 = new_val
+        if self._descriptor is not None:
+            # Unload so next load_model applies the exact requested precision cleanly
+            self.unload()
 
     def unload(self) -> None:
         self._descriptor = None
         self._loaded_path = None
-        if self._device.type == "cuda":
+        self._model_fp16 = False
+        if self._device is not None and self._device.type == "cuda":
+            import torch
+
             torch.cuda.empty_cache()
 
-    def load_model(self, model_path: Path) -> ImageModelDescriptor:
+    def load_model(self, model_path: Path) -> Any:
         resolved = model_path.resolve()
+        if resolved.suffix.lower() not in MODEL_EXTENSIONS:
+            raise ValueError(
+                f"Extensión de modelo no permitida ({resolved.suffix}). "
+                "Solo se permiten .safetensors y .pth."
+            )
+
+        expected_sha = expected_sha256_for_model(resolved)
+        if expected_sha is not None:
+            verify_file_sha256(resolved, expected_sha)
+
         if self._descriptor is not None and self._loaded_path == resolved:
             return self._descriptor
 
+        from spandrel import ImageModelDescriptor, ModelLoader
+
+        device = self._ensure_device()
         self.unload()
-        descriptor = ModelLoader(device=self._device).load_from_file(str(resolved))
+        descriptor = ModelLoader(device=device).load_from_file(str(resolved))
         if not isinstance(descriptor, ImageModelDescriptor):
             raise TypeError(f"El archivo {model_path.name} no es un modelo de imagen compatible.")
 
         descriptor.eval()
-        use_half = self._use_fp16 and getattr(descriptor, "supports_half", True)
+        use_half = (
+            self._want_fp16
+            and device.type == "cuda"
+            and getattr(descriptor, "supports_half", True)
+        )
         if use_half:
             try:
                 descriptor.model.half()
@@ -120,33 +173,32 @@ class UpscaleEngine:
         progress_cb: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[Image.Image, int]:
+        import torch
+
         descriptor = self.load_model(model_path)
         scale = int(descriptor.scale)
         rgb = image.convert("RGB")
+        w, h = rgb.size
+        out_pixels = (w * scale) * (h * scale)
+        if out_pixels > MAX_OUTPUT_PIXELS:
+            raise ValueError(
+                f"La resolución de salida ({w * scale}×{h * scale}) supera el límite seguro de {MAX_OUTPUT_PIXELS // 1_000_000} MP."
+            )
+
         np_img = np.asarray(rgb, dtype=np.float32) / 255.0
         tensor = torch.from_numpy(np_img).permute(2, 0, 1).unsqueeze(0)  # NCHW
 
-        _, _, h, w = tensor.shape
-        out_tensor = self._run_tiled(
+        out_uint8 = self._run_tiled(
             descriptor,
             tensor,
             scale=scale,
-            tile_size=tile_size,
-            tile_pad=tile_pad,
+            tile_size=max(64, int(tile_size)),
+            tile_pad=max(0, int(tile_pad)),
             progress_cb=progress_cb,
             cancel_check=cancel_check,
         )
 
-        out_np = (
-            out_tensor.squeeze(0)
-            .clamp(0.0, 1.0)
-            .permute(1, 2, 0)
-            .mul(255.0)
-            .round()
-            .byte()
-            .cpu()
-            .numpy()
-        )
+        out_np = out_uint8.squeeze(0).permute(1, 2, 0).numpy()
         result_img = Image.fromarray(out_np, mode="RGB")
 
         if target_size is not None:
@@ -161,42 +213,45 @@ class UpscaleEngine:
 
         return result_img, scale
 
-    def _infer_tile(
-        self,
-        descriptor: ImageModelDescriptor,
-        tile: torch.Tensor,
-    ) -> torch.Tensor:
-        tile_dev = tile.to(self._device, non_blocking=True)
+    def _infer_tile_uint8(self, descriptor: Any, tile: Any) -> Any:
+        import torch
+
+        device = self._ensure_device()
+        tile_dev = tile.to(device)
         if self._model_fp16:
             tile_dev = tile_dev.half()
         try:
             with torch.inference_mode():
                 out = descriptor(tile_dev)
-            return out.float().cpu()
+                # Convert to uint8 on GPU before PCIe D2H copy (4x less bandwidth & CPU RAM)
+                return out.clamp(0.0, 1.0).mul(255.0).round().byte().cpu()
         except RuntimeError:
-            # Fallback to fp32 if a specific model fails in fp16
             if self._model_fp16:
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 descriptor.model.float()
                 self._model_fp16 = False
                 with torch.inference_mode():
-                    out = descriptor(tile.to(self._device).float())
-                return out.float().cpu()
+                    out = descriptor(tile.to(device).float())
+                    return out.clamp(0.0, 1.0).mul(255.0).round().byte().cpu()
             raise
 
     def _run_tiled(
         self,
-        descriptor: ImageModelDescriptor,
-        tensor: torch.Tensor,
+        descriptor: Any,
+        tensor: Any,
         *,
         scale: int,
         tile_size: int,
         tile_pad: int,
         progress_cb: Callable[[int, int], None] | None,
         cancel_check: Callable[[], bool] | None,
-    ) -> torch.Tensor:
+    ) -> Any:
+        import torch
+
         batch, channels, height, width = tensor.shape
         out_h, out_w = height * scale, width * scale
-        output = torch.empty((batch, channels, out_h, out_w), dtype=torch.float32)
+        output = torch.empty((batch, channels, out_h, out_w), dtype=torch.uint8)
 
         tiles_x = max(1, math.ceil(width / tile_size))
         tiles_y = max(1, math.ceil(height / tile_size))
@@ -221,7 +276,7 @@ class UpscaleEngine:
                 pad_y1 = min(in_y1 + tile_pad, height)
 
                 input_tile = tensor[:, :, pad_y0:pad_y1, pad_x0:pad_x1]
-                out_tile = self._infer_tile(descriptor, input_tile)
+                out_tile = self._infer_tile_uint8(descriptor, input_tile)
 
                 out_x0 = in_x0 * scale
                 out_x1 = in_x1 * scale
@@ -241,8 +296,6 @@ class UpscaleEngine:
                 if progress_cb:
                     progress_cb(done, total_tiles)
 
-        if self._device.type == "cuda":
-            torch.cuda.empty_cache()
         return output
 
     def upscale_file(
@@ -259,6 +312,7 @@ class UpscaleEngine:
         progress_cb: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> UpscaleResult:
+        fmt_clean = normalize_output_format(output_format)
         t0 = time.perf_counter()
         with Image.open(src_path) as img:
             src_size = img.size
@@ -273,9 +327,8 @@ class UpscaleEngine:
             )
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        ext = ".jpg" if output_format.lower() in ("jpg", "jpeg") else f".{output_format.lower()}"
-        out_path = out_dir / f"{src_path.stem}_{scale}x_{model_path.stem}{ext}"
-        save_image(upscaled, out_path, fmt=output_format, quality=quality)
+        out_path = out_dir / f"{src_path.stem}_{scale}x_{model_path.stem}.{fmt_clean}"
+        save_image(upscaled, out_path, fmt=fmt_clean, quality=quality)
         elapsed = time.perf_counter() - t0
         return UpscaleResult(
             src_path=src_path,

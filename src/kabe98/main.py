@@ -1,23 +1,21 @@
-"""Entry point for kabe98 (desktop GUI today; ready for future --tui)."""
+"""Entry point for kabe98 (desktop GUI today; lazy-loads PyTorch/CUDA)."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 
-from kabe98.core.upscaler import query_gpu_status
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kabe98",
-        description="Neo-Win98 Anime Wallpaper Downloader & GPU Upscaler",
+        description="Neo-Win98 Wallpaper Downloader & GPU Upscaler",
     )
     parser.add_argument(
         "--theme",
         choices=("auto", "light", "dark"),
-        default="auto",
-        help="Tema visual Neo-Win98 (por defecto sigue a KDE Plasma).",
+        default=None,
+        help="Tema visual Neo-Win98 (por defecto usa la preferencia guardada / KDE Plasma).",
     )
     parser.add_argument(
         "--gpu-info",
@@ -30,7 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.gpu_info:
-        st = query_gpu_status()
+        from kabe98.core.upscaler import query_gpu_status
+
+        st = query_gpu_status(allow_init=True)
         print(
             f"CUDA={st.available} | GPU={st.name} | CUDA_VER={st.cuda_version} | "
             f"VRAM={st.used_vram_mb}/{st.total_vram_mb} MiB"

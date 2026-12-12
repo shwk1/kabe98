@@ -10,7 +10,6 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs {
         inherit system;
-        config.allowUnfree = true;
       };
 
       runtimeLibs = with pkgs; [
@@ -41,7 +40,6 @@
         libxi
         libice
         libsm
-        libxcb
         libkrb5
         e2fsprogs
         nss
@@ -75,7 +73,6 @@
           unset QML2_IMPORT_PATH
           unset QT_QPA_PLATFORMTHEME
           export KABE98_ROOT="$PWD"
-          echo "[kabe98] devShell ready — Python: $(python3 --version) | gallery-dl: $(gallery-dl --version)"
         '';
       };
     };

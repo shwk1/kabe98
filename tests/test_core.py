@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from kabe98.core.config import AppConfig
 from kabe98.core.downloader import (
     DownloadJob,
     DownloadResult,
@@ -16,6 +17,7 @@ from kabe98.core.downloader import (
     build_konachan_url,
     collect_local_images,
     extract_zip_images,
+    validate_http_url,
 )
 from kabe98.core.image_ops import (
     ImageInfo,
@@ -29,6 +31,19 @@ from kabe98.core.library import (
     approve_to_wallpapers,
     list_wallpapers,
     trash_wallpaper,
+)
+from kabe98.core.models import (
+    BUILTIN_MODELS,
+    MODEL_EXTENSIONS,
+    ModelSpec,
+    verify_file_sha256,
+)
+from kabe98.core.search import (
+    SearchItem,
+    SearchQuery,
+    build_konachan_tags,
+    build_wallhaven_params,
+    parse_min_resolution,
 )
 
 # ---------------------------------------------------------------------------
@@ -374,3 +389,180 @@ def test_zip_extraction_blocks_traversal_and_handles_collisions(tmp_path: Path) 
     files = extract_zip_images(zpath, out_dir)
     assert [f.name for f in files] == ["evil.png", "evil_1.png"]
     assert all(f.parent == out_dir / "pack" for f in files)
+
+
+# ---------------------------------------------------------------------------
+# search.py & models.py
+# ---------------------------------------------------------------------------
+
+
+def test_wallhaven_params_always_sfw_and_apply_filters() -> None:
+    q = SearchQuery(
+        source="wallhaven",
+        query="cyberpunk city",
+        category="general",
+        sorting="relevance",
+        min_resolution="2560x1440",
+        orientation="landscape",
+        page=2,
+    )
+    params = build_wallhaven_params(q)
+    assert params["purity"] == "100"
+    assert params["categories"] == "100"
+    assert params["sorting"] == "relevance"
+    assert params["q"] == "cyberpunk city"
+    assert params["atleast"] == "2560x1440"
+    assert params["ratios"] == "landscape"
+    assert params["page"] == "2"
+
+
+def test_konachan_search_tags_always_safe_and_parse_res() -> None:
+    q = SearchQuery(source="konachan", query="night, sky", sorting="toplist")
+    tags = build_konachan_tags(q)
+    assert tags == "rating:safe night sky order:score"
+    assert parse_min_resolution("2560x1440") == (2560, 1440)
+    assert parse_min_resolution("") == (0, 0)
+    assert parse_min_resolution("invalid") == (0, 0)
+
+
+def test_search_item_metadata_and_builtin_model_categories() -> None:
+    item = SearchItem(
+        source="wallhaven",
+        item_id="9oe8yd",
+        width=3840,
+        height=2160,
+        file_size=2 * 1024 * 1024,
+        thumb_url="https://example.com/t.jpg",
+        preview_url="https://example.com/p.jpg",
+        full_url="https://example.com/f.jpg",
+        page_url="https://example.com",
+        ext=".jpg",
+    )
+    assert item.filename_stem == "wallhaven-9oe8yd"
+    assert item.aspect_label == "16:9"
+    assert item.size_human == "2.0 MB"
+
+    badges = {m.category_badge for m in BUILTIN_MODELS}
+    assert "[Foto/General]" in badges
+    assert "[Anime]" in badges
+
+
+# ---------------------------------------------------------------------------
+# P0 / P1 / P2 security, config & hardening tests
+# ---------------------------------------------------------------------------
+
+
+def test_gallery_dl_blocks_flag_injection_and_non_http_urls(tmp_path: Path) -> None:
+    for bad in ("--exec=id", "-c /etc/passwd", "file:///etc/passwd", "ftp://example.com/a"):
+        with pytest.raises(ValueError):
+            validate_http_url(bad)
+        with pytest.raises(ValueError):
+            build_gallery_dl_cmd(
+                bad,
+                dest_dir=tmp_path,
+                limit=1,
+                min_width=0,
+                horizontal_only=False,
+                sleep_request=1.0,
+                archive_db=None,
+            )
+
+    cmd = build_gallery_dl_cmd(
+        "https://konachan.net/post?tags=rating:safe",
+        dest_dir=tmp_path,
+        limit=2,
+        min_width=0,
+        horizontal_only=False,
+        sleep_request=1.0,
+        archive_db=None,
+    )
+    assert "--ignore-config" in cmd
+    assert cmd[-2] == "--"
+    assert cmd[-1] == "https://konachan.net/post?tags=rating:safe"
+
+
+def test_sfw_override_attempts_are_stripped() -> None:
+    url = build_konachan_url("rating:explicit", order_historic=False, date_range="2008&evil=1")
+    assert "rating:explicit" not in url
+    assert "rating:safe" in url
+    assert "&evil=1" not in url
+
+    tags = build_konachan_tags(SearchQuery(source="konachan", query="rating:explicit kanon"))
+    assert tags == "rating:safe kanon order:score"
+
+
+def test_zip_bomb_limits_are_enforced(tmp_path: Path) -> None:
+    zpath = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.png", b"\x00" * (2 * 1024 * 1024))
+
+    with pytest.raises(ValueError, match="límite"):
+        extract_zip_images(zpath, tmp_path / "out", max_single_bytes=1024 * 1024)
+
+    zcount = tmp_path / "many.zip"
+    with zipfile.ZipFile(zcount, "w") as zf:
+        for i in range(5):
+            zf.writestr(f"img_{i}.png", b"abc")
+
+    with pytest.raises(ValueError, match="límite seguro"):
+        extract_zip_images(zcount, tmp_path / "out2", max_files=3)
+
+
+def test_models_sha256_and_pt_blocked(tmp_path: Path) -> None:
+    assert ".pt" not in MODEL_EXTENSIONS
+    assert ".safetensors" in MODEL_EXTENSIONS
+    assert all(m.sha256 and len(m.sha256) == 64 for m in BUILTIN_MODELS)
+
+    sample = tmp_path / "fake.pth"
+    sample.write_bytes(b"corrupt weights")
+    with pytest.raises(ValueError, match="SHA-256"):
+        verify_file_sha256(sample, "0" * 64)
+
+    local_pth = ModelSpec("c1", "custom", "my.pth", 0, "local", category="local")
+    local_st = ModelSpec("c2", "custom", "my.safetensors", 0, "local", category="local")
+    assert local_pth.requires_pickle_confirmation is True
+    assert local_st.requires_pickle_confirmation is False
+
+
+def test_config_sanitization_persistence_and_upscaled_cleanup(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        '{"default_tile_size": 0, "output_format": "exe", "theme_mode": "bogus", "jpeg_quality": 999}',
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(config_file=cfg_file)
+    assert cfg.default_tile_size == 64
+    assert cfg.output_format == "png"
+    assert cfg.theme_mode == "auto"
+    assert cfg.jpeg_quality == 100
+
+    cfg.cache_dir = tmp_path / "cache"
+    cfg.config_dir = tmp_path / "cfg"
+    cfg.ensure_dirs()
+    orphan = cfg.upscaled_dir / "orphan_4x.png"
+    orphan.write_bytes(b"tmp")
+    assert cfg.cleanup_upscaled_cache() == 1
+    assert not orphan.exists()
+
+    cfg.use_fp16 = False
+    cfg.theme_mode = "dark"
+    cfg.last_model_id = "4x-ultrasharp"
+    cfg.save()
+    reloaded = AppConfig.load(config_file=cfg.config_file)
+    assert reloaded.use_fp16 is False
+    assert reloaded.theme_mode == "dark"
+    assert reloaded.last_model_id == "4x-ultrasharp"
+
+
+def test_trash_respects_xdg_data_home_and_rejects_invalid_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xdg = tmp_path / "custom_xdg_data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    f = tmp_path / "pic.png"
+    f.write_bytes(b"123")
+    moved = trash_wallpaper(f)
+    assert moved == xdg / "Trash" / "files" / "pic.png"
+
+    with pytest.raises(ValueError, match="Formato"):
+        approve_to_wallpapers(Image.new("RGB", (8, 8)), tmp_path, stem="x", fmt="exe")
