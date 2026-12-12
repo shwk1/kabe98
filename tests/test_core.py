@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import sys
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock
 
+import httpx
+import numpy as np
 import pytest
 from PIL import Image
 
+from kabe98 import __version__
 from kabe98.core.config import AppConfig
 from kabe98.core.downloader import (
     DownloadJob,
@@ -36,15 +43,31 @@ from kabe98.core.models import (
     BUILTIN_MODELS,
     MODEL_EXTENSIONS,
     ModelSpec,
+    download_model,
     verify_file_sha256,
 )
 from kabe98.core.search import (
+    USER_AGENT,
     SearchItem,
     SearchQuery,
     build_konachan_tags,
     build_wallhaven_params,
+    close_http_client,
     parse_min_resolution,
+    search_konachan,
+    search_wallhaven,
+    stream_to_file,
 )
+from kabe98.core.upscaler import UpscaleEngine, _is_oom_error, query_gpu_status
+
+
+@pytest.fixture(autouse=True)
+def _mock_gallery_dl_which(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep gallery-dl CLI tests hermetic even outside nix develop."""
+    monkeypatch.setattr(
+        "kabe98.core.downloader.shutil.which",
+        lambda name: "/usr/bin/gallery-dl" if name == "gallery-dl" else None,
+    )
 
 # ---------------------------------------------------------------------------
 # image_ops.py
@@ -566,3 +589,250 @@ def test_trash_respects_xdg_data_home_and_rejects_invalid_format(
 
     with pytest.raises(ValueError, match="Formato"):
         approve_to_wallpapers(Image.new("RGB", (8, 8)), tmp_path, stem="x", fmt="exe")
+
+
+# ---------------------------------------------------------------------------
+# 2nd Council: upscaler, HTTP MockTransport, redirect security & cache LRU
+# ---------------------------------------------------------------------------
+
+
+def test_upscaler_lazy_gpu_status_and_pt_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    st = query_gpu_status(allow_init=False)
+    assert st.initialized is False
+    assert "torch" not in sys.modules
+
+    engine = UpscaleEngine(use_fp16=True)
+    bad_model = tmp_path / "evil.pt"
+    bad_model.write_bytes(b"pt")
+    with pytest.raises(ValueError, match="no permitida"):
+        engine.load_model(bad_model)
+
+
+def test_upscaler_cache_hit_skips_sha256_and_set_fp16_unloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = UpscaleEngine(use_fp16=True)
+    model_path = tmp_path / "RealESRGAN_x4plus.pth"
+    model_path.write_bytes(b"dummy")
+    fake_desc = MagicMock(scale=4)
+    engine._descriptor = fake_desc
+    engine._loaded_path = model_path.resolve()
+
+    verify_mock = MagicMock()
+    monkeypatch.setattr("kabe98.core.upscaler.verify_file_sha256", verify_mock)
+    assert engine.load_model(model_path) is fake_desc
+    verify_mock.assert_not_called()
+
+    engine.set_fp16(False)
+    assert engine._descriptor is None
+    assert engine._loaded_path is None
+    assert engine._want_fp16 is False
+
+
+def test_upscaler_oom_backoff_and_unique_dest_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _is_oom_error(RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")) is True
+    assert _is_oom_error(RuntimeError("generic error")) is False
+
+    engine = UpscaleEngine(use_fp16=True)
+    fake_desc = MagicMock(scale=2)
+    monkeypatch.setattr(engine, "load_model", lambda _p: fake_desc)
+
+    seen_tiles: list[int] = []
+
+    class _FakeUint8Tensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def squeeze(self, _dim: int) -> _FakeUint8Tensor:
+            return self
+
+        def permute(self, *_dims: int) -> _FakeUint8Tensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    def _fake_run_tiled(_desc, _tensor, *, scale: int, tile_size: int, **_kw):
+        seen_tiles.append(tile_size)
+        if tile_size > 128:
+            raise RuntimeError("CUDA out of memory")
+        return _FakeUint8Tensor(np.zeros((16 * scale, 16 * scale, 3), dtype=np.uint8))
+
+    fake_torch = MagicMock()
+    fake_torch.from_numpy.return_value.permute.return_value.unsqueeze.return_value = MagicMock()
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(engine, "_run_tiled", _fake_run_tiled)
+
+    src = tmp_path / "img.png"
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(src)
+    model_path = tmp_path / "fake.safetensors"
+    model_path.write_bytes(b"ok")
+
+    res1 = engine.upscale_file(src, tmp_path / "out", model_path, tile_size=512)
+    assert seen_tiles == [512, 256, 128]
+    assert res1.out_size == (32, 32)
+    assert res1.out_path.is_file()
+
+    # Second call must not overwrite res1.out_path
+    seen_tiles.clear()
+    res2 = engine.upscale_file(src, tmp_path / "out", model_path, tile_size=128)
+    assert res2.out_path != res1.out_path
+    assert res1.out_path.is_file() and res2.out_path.is_file()
+
+
+def test_http_mock_wallhaven_seed_konachan_fail_closed_and_redirect_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert __version__ in USER_AGENT
+    model_payload = b"mock-safetensors-weights-payload"
+    model_sha = hashlib.sha256(model_payload).hexdigest()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "wallhaven.cc/api/v1/search" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "abc123",
+                            "dimension_x": 2560,
+                            "dimension_y": 1440,
+                            "file_size": 123456,
+                            "path": "https://w.wallhaven.cc/full/ab/wallhaven-abc123.jpg",
+                            "thumbs": {
+                                "small": "https://th.wallhaven.cc/small/ab/abc123.jpg",
+                                "large": "https://th.wallhaven.cc/lg/ab/abc123.jpg",
+                            },
+                            "url": "https://wallhaven.cc/w/abc123",
+                        }
+                    ],
+                    "meta": {"current_page": 1, "last_page": 3, "total": 60, "seed": "XyZ987"},
+                },
+            )
+        if "konachan.net/post.json" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "rating": "s",
+                        "width": 1920,
+                        "height": 1080,
+                        "file_size": 5000,
+                        "file_url": "https://konachan.net/image/1.jpg",
+                        "preview_url": "https://konachan.net/prev/1.jpg",
+                        "sample_url": "https://konachan.net/sample/1.jpg",
+                    },
+                    {
+                        "id": 2,
+                        "rating": "q",
+                        "width": 1920,
+                        "height": 1080,
+                        "file_url": "https://konachan.net/image/2.jpg",
+                    },
+                    {
+                        "id": 3,
+                        "rating": None,
+                        "width": 1920,
+                        "height": 1080,
+                        "file_url": "https://konachan.net/image/3.jpg",
+                    },
+                ],
+            )
+        if url == "https://models.example.com/good.safetensors":
+            return httpx.Response(
+                200,
+                content=model_payload,
+                headers={"content-length": str(len(model_payload))},
+            )
+        if url == "https://models.example.com/downgrade":
+            return httpx.Response(
+                302,
+                headers={"location": "http://insecure.example.com/file.bin"},
+            )
+        if url == "http://insecure.example.com/file.bin":
+            return httpx.Response(200, content=b"plain-http")
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=True)
+    monkeypatch.setattr("kabe98.core.search.get_http_client", lambda: mock_client)
+
+    try:
+        wh_page = search_wallhaven(SearchQuery(source="wallhaven", sorting="random"))
+        assert wh_page.seed == "XyZ987"
+        assert len(wh_page.items) == 1
+        params_p2 = build_wallhaven_params(
+            SearchQuery(source="wallhaven", sorting="random", page=2, seed=wh_page.seed or "")
+        )
+        assert params_p2["seed"] == "XyZ987"
+
+        kc_page = search_konachan(SearchQuery(source="konachan", orientation="landscape"))
+        assert [it.item_id for it in kc_page.items] == ["1"]
+
+        spec = ModelSpec(
+            id="mock",
+            name="Mock",
+            filename="good.safetensors",
+            scale=4,
+            description="mock",
+            url="https://models.example.com/good.safetensors",
+            sha256=model_sha,
+        )
+        saved = download_model(spec, tmp_path / "models")
+        assert saved.read_bytes() == model_payload
+
+        bad_spec = ModelSpec(
+            id="bad",
+            name="Bad",
+            filename="bad.safetensors",
+            scale=4,
+            description="bad",
+            url="https://models.example.com/good.safetensors",
+            sha256="0" * 64,
+        )
+        with pytest.raises(ValueError, match="SHA-256"):
+            download_model(bad_spec, tmp_path / "models")
+        assert not (tmp_path / "models" / "bad.safetensors").exists()
+
+        # HTTPS -> HTTP redirect downgrade must be blocked
+        with pytest.raises(ValueError, match="https://"):
+            stream_to_file(
+                "https://models.example.com/downgrade",
+                tmp_path / "downgrade.bin",
+                max_bytes=1024,
+            )
+    finally:
+        mock_client.close()
+        close_http_client()
+
+
+def test_thumbs_lru_eviction_and_staging_packs_cleanup(tmp_path: Path) -> None:
+    cfg = AppConfig(cache_dir=tmp_path / "cache", config_dir=tmp_path / "cfg")
+    cfg.ensure_dirs()
+
+    old_f = cfg.thumbs_dir / "old.img"
+    mid_f = cfg.thumbs_dir / "mid.img"
+    new_f = cfg.thumbs_dir / "new.img"
+    for idx, f in enumerate((old_f, mid_f, new_f), 1):
+        f.write_bytes(b"x" * 100)
+        os.utime(f, (1000 * idx, 1000 * idx))
+
+    removed = cfg.evict_thumbs_cache(max_bytes=150)
+    assert removed == 2
+    assert not old_f.exists()
+    assert not mid_f.exists()
+    assert new_f.exists()
+
+    pack_file = cfg.staging_dir / "packs" / "zip1" / "a.png"
+    pack_file.parent.mkdir(parents=True)
+    pack_file.write_bytes(b"img")
+    keep_file = cfg.staging_dir / "keep.png"
+    keep_file.write_bytes(b"keep")
+
+    assert cfg.cleanup_staging_packs() == 1
+    assert not (cfg.staging_dir / "packs").exists()
+    assert keep_file.exists()

@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 
+from kabe98 import __version__
+
 from .image_ops import format_aspect_label, format_size_human
 from .library import unique_dest_path
 
 WALLHAVEN_API = "https://wallhaven.cc/api/v1/search"
 KONACHAN_API = "https://konachan.net/post.json"
-USER_AGENT = "kabe98/0.2 (+https://github.com/shwk1/kabe98)"
+USER_AGENT = f"kabe98/{__version__} (+https://github.com/shwk1/kabe98)"
 
 MAX_THUMB_BYTES = 15 * 1024 * 1024  # 15 MiB cap for thumbnails/previews
 MAX_WALLPAPER_BYTES = 100 * 1024 * 1024  # 100 MiB cap for full wallpapers
@@ -46,12 +50,24 @@ def get_http_client() -> httpx.Client:
         return _shared_client
 
 
-def _require_https_url(url: str) -> str:
+def close_http_client() -> None:
+    """Close the shared httpx.Client cleanly on application shutdown."""
+    global _shared_client
+    with _client_lock:
+        if _shared_client is not None and not _shared_client.is_closed:
+            _shared_client.close()
+        _shared_client = None
+
+
+def require_https_url(url: str) -> str:
     clean = url.strip()
     parsed = urlparse(clean)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise ValueError(f"URL remota rechazada (solo https://): {url!r}")
     return clean
+
+
+_require_https_url = require_https_url
 
 
 @dataclass(frozen=True)
@@ -63,6 +79,7 @@ class SearchQuery:
     min_resolution: str = ""  # "" | "1920x1080" | "2560x1440" | "3840x2160"
     orientation: str = "landscape"  # "landscape" | "portrait" | "any"
     page: int = 1
+    seed: str = ""  # Wallhaven random pagination seed
 
 
 @dataclass(frozen=True)
@@ -97,6 +114,7 @@ class SearchPage:
     page: int
     last_page: int
     total: int
+    seed: str | None = None
 
 
 def parse_min_resolution(min_resolution: str) -> tuple[int, int]:
@@ -130,6 +148,8 @@ def build_wallhaven_params(query: SearchQuery) -> dict[str, str]:
         params["atleast"] = query.min_resolution.strip()
     if query.orientation in ("landscape", "portrait"):
         params["ratios"] = query.orientation
+    if sorting == "random" and query.seed.strip():
+        params["seed"] = query.seed.strip()
     return params
 
 
@@ -194,11 +214,13 @@ def search_wallhaven(query: SearchQuery, *, timeout: float = 20.0) -> SearchPage
             )
         )
 
+    seed = str(meta.get("seed") or "").strip() or None
     return SearchPage(
         items=items,
         page=int(meta.get("current_page") or query.page),
         last_page=max(1, int(meta.get("last_page") or 1)),
         total=int(meta.get("total") or len(items)),
+        seed=seed,
     )
 
 
@@ -272,11 +294,13 @@ def _stream_bounded_bytes(
     max_bytes: int,
     timeout: float,
 ) -> bytes:
-    safe_url = _require_https_url(url)
+    safe_url = require_https_url(url)
     client = get_http_client()
     buf = bytearray()
     with client.stream("GET", safe_url, timeout=timeout) as resp:
         resp.raise_for_status()
+        # Re-validate final URL after any HTTP redirects (block https -> http downgrade)
+        require_https_url(str(resp.url))
         cl = int(resp.headers.get("content-length") or 0)
         if cl > max_bytes:
             raise ValueError(f"Respuesta remota excede el límite de {max_bytes // (1024*1024)} MB.")
@@ -285,6 +309,63 @@ def _stream_bounded_bytes(
             if len(buf) > max_bytes:
                 raise ValueError(f"Descarga abortada: supera {max_bytes // (1024*1024)} MB.")
     return bytes(buf)
+
+
+def stream_to_file(
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: int,
+    timeout: float = 60.0,
+    chunk_size: int = 128 * 1024,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    expected_sha256: str | None = None,
+) -> Path:
+    """Stream an HTTPS resource atomically to dest with byte cap, redirect check, and optional SHA-256."""
+    safe_url = require_https_url(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
+    hasher = hashlib.sha256() if expected_sha256 else None
+    client = get_http_client()
+    written = 0
+
+    try:
+        with client.stream("GET", safe_url, timeout=timeout) as resp:
+            resp.raise_for_status()
+            require_https_url(str(resp.url))
+            total = int(resp.headers.get("content-length") or 0)
+            if total > max_bytes:
+                raise ValueError(
+                    f"El archivo remoto supera el límite de {max_bytes // (1024 * 1024)} MB."
+                )
+            with tmp.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=chunk_size):
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Descarga cancelada por el usuario.")
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ValueError(
+                            f"Descarga abortada: supera {max_bytes // (1024 * 1024)} MB."
+                        )
+                    fh.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    if progress_cb:
+                        progress_cb(written, total)
+
+        if hasher is not None and expected_sha256:
+            actual = hasher.hexdigest()
+            if actual.lower() != expected_sha256.lower():
+                raise ValueError(
+                    f"SHA-256 inválido al descargar {dest.name}: "
+                    f"esperado {expected_sha256[:12]}..., obtenido {actual[:12]}..."
+                )
+        tmp.replace(dest)
+        return dest
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def fetch_cached_image_bytes(
@@ -299,6 +380,10 @@ def fetch_cached_image_bytes(
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
     cached = cache_dir / f"{digest}.img"
     if cached.is_file():
+        try:
+            os.utime(cached, None)
+        except OSError:
+            pass
         return cached.read_bytes()
 
     content = _stream_bounded_bytes(url, max_bytes=max_bytes, timeout=timeout)
@@ -320,27 +405,11 @@ def download_search_item(
     max_bytes: int = MAX_WALLPAPER_BYTES,
 ) -> Path:
     """Download the full-resolution wallpaper into dest_dir safely without collisions."""
-    safe_url = _require_https_url(item.full_url)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = unique_dest_path(dest_dir, item.filename_stem, item.ext)
-    tmp = dest_dir / f".{dest.name}.{uuid.uuid4().hex[:8]}.part"
-
-    client = get_http_client()
-    written = 0
-    try:
-        with client.stream("GET", safe_url, timeout=timeout) as resp:
-            resp.raise_for_status()
-            cl = int(resp.headers.get("content-length") or 0)
-            if cl > max_bytes:
-                raise ValueError(f"El fondo supera el límite de {max_bytes // (1024*1024)} MB.")
-            with tmp.open("wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=128 * 1024):
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise ValueError(f"Descarga abortada: supera {max_bytes // (1024*1024)} MB.")
-                    fh.write(chunk)
-        tmp.replace(dest)
-        return dest
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    return stream_to_file(
+        item.full_url,
+        dest,
+        max_bytes=max_bytes,
+        timeout=timeout,
+    )

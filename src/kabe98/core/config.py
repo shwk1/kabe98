@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -11,37 +12,6 @@ APP_NAME = "kabe98"
 
 VALID_OUTPUT_FORMATS: frozenset[str] = frozenset({"png", "webp", "jpg"})
 VALID_THEME_MODES: frozenset[str] = frozenset({"auto", "light", "dark"})
-
-CLASSIC_2000S_TAGS: list[str] = [
-    "kanon",
-    "air_(visual_novel)",
-    "love_hina",
-    "chobits",
-    "os-tan",
-    "to_heart",
-    "clannad",
-    "shuffle!",
-    "tsukihime",
-    "haruhi_suzumiya",
-]
-
-ARCHIVE_ORG_PACKS: list[dict[str, str]] = [
-    {
-        "name": "Chobits Digital Fanbox",
-        "url": "https://archive.org/details/chobits-digital-fanbox",
-        "notes": "CD-ROM japonés de accesorios 4:3 (1024×768)",
-    },
-    {
-        "name": "Sister Princess Desktop Accessories 2",
-        "url": "https://archive.org/details/sisterprincess-2",
-        "notes": "Colección de fondos clásicos de escritorio 4:3",
-    },
-    {
-        "name": "Saber Marionette J (Themeworld)",
-        "url": "https://archive.org/details/smjtheme",
-        "notes": "Temas y fondos clásicos Win98/XP",
-    },
-]
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -141,6 +111,55 @@ class AppConfig:
                 if entry.is_file() and entry.resolve().is_relative_to(root):
                     entry.unlink(missing_ok=True)
                     removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def cleanup_staging_packs(self) -> int:
+        """Remove extracted temporary ZIP packs under cache/staging/packs on startup."""
+        packs_dir = self.staging_dir / "packs"
+        if not packs_dir.is_dir() or packs_dir.is_symlink():
+            return 0
+        root = self.staging_dir.resolve()
+        try:
+            resolved = packs_dir.resolve()
+            if not resolved.is_relative_to(root) or resolved == root:
+                return 0
+            count = sum(1 for p in resolved.rglob("*") if p.is_file())
+            shutil.rmtree(resolved, ignore_errors=True)
+            return count
+        except OSError:
+            return 0
+
+    def evict_thumbs_cache(self, max_bytes: int = 256 * 1024 * 1024) -> int:
+        """LRU-evict oldest thumbnail cache files when total size exceeds max_bytes."""
+        if not self.thumbs_dir.is_dir() or max_bytes < 0:
+            return 0
+        root = self.thumbs_dir.resolve()
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        for entry in self.thumbs_dir.iterdir():
+            try:
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                if not entry.resolve().is_relative_to(root):
+                    continue
+                st = entry.stat()
+                entries.append((st.st_mtime, st.st_size, entry))
+                total += st.st_size
+            except OSError:
+                continue
+        if total <= max_bytes:
+            return 0
+        entries.sort(key=lambda item: item[0])  # oldest mtime first
+        removed = 0
+        for _mtime, size, path in entries:
+            if total <= max_bytes:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total -= size
+                removed += 1
             except OSError:
                 pass
         return removed

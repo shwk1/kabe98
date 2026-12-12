@@ -14,9 +14,20 @@ import numpy as np
 from PIL import Image
 
 from .image_ops import compute_proportional_target, normalize_output_format, save_image
+from .library import unique_dest_path
 from .models import MODEL_EXTENSIONS, expected_sha256_for_model, verify_file_sha256
 
 MAX_OUTPUT_PIXELS = 120_000_000  # ~120 MP safety cap (~360 MiB uint8 RGB)
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """Detect PyTorch/CUDA out-of-memory exceptions without forcing torch import."""
+    msg = str(exc).lower()
+    if "out of memory" in msg:
+        return True
+    torch_mod = sys.modules.get("torch")
+    oom_cls = getattr(torch_mod, "OutOfMemoryError", None) if torch_mod is not None else None
+    return bool(oom_cls is not None and isinstance(exc, oom_cls))
 
 
 @dataclass(frozen=True)
@@ -126,12 +137,12 @@ class UpscaleEngine:
                 "Solo se permiten .safetensors y .pth."
             )
 
+        if self._descriptor is not None and self._loaded_path == resolved:
+            return self._descriptor
+
         expected_sha = expected_sha256_for_model(resolved)
         if expected_sha is not None:
             verify_file_sha256(resolved, expected_sha)
-
-        if self._descriptor is not None and self._loaded_path == resolved:
-            return self._descriptor
 
         from spandrel import ImageModelDescriptor, ModelLoader
 
@@ -188,15 +199,27 @@ class UpscaleEngine:
         np_img = np.asarray(rgb, dtype=np.float32) / 255.0
         tensor = torch.from_numpy(np_img).permute(2, 0, 1).unsqueeze(0)  # NCHW
 
-        out_uint8 = self._run_tiled(
-            descriptor,
-            tensor,
-            scale=scale,
-            tile_size=max(64, int(tile_size)),
-            tile_pad=max(0, int(tile_pad)),
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        cur_tile = max(64, int(tile_size))
+        pad = max(0, int(tile_pad))
+        while True:
+            try:
+                out_uint8 = self._run_tiled(
+                    descriptor,
+                    tensor,
+                    scale=scale,
+                    tile_size=cur_tile,
+                    tile_pad=min(pad, cur_tile // 2),
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                )
+                break
+            except RuntimeError as exc:
+                if _is_oom_error(exc) and cur_tile > 64:
+                    if self._device is not None and self._device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    cur_tile = max(64, cur_tile // 2)
+                    continue
+                raise
 
         out_np = out_uint8.squeeze(0).permute(1, 2, 0).numpy()
         result_img = Image.fromarray(out_np, mode="RGB")
@@ -225,7 +248,12 @@ class UpscaleEngine:
                 out = descriptor(tile_dev)
                 # Convert to uint8 on GPU before PCIe D2H copy (4x less bandwidth & CPU RAM)
                 return out.clamp(0.0, 1.0).mul(255.0).round().byte().cpu()
-        except RuntimeError:
+        except RuntimeError as exc:
+            if _is_oom_error(exc):
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                # Let upscale_pil halve tile_size instead of doubling VRAM via FP32
+                raise
             if self._model_fp16:
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -327,7 +355,9 @@ class UpscaleEngine:
             )
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{src_path.stem}_{scale}x_{model_path.stem}.{fmt_clean}"
+        out_path = unique_dest_path(
+            out_dir, f"{src_path.stem}_{scale}x_{model_path.stem}", f".{fmt_clean}"
+        )
         save_image(upscaled, out_path, fmt=fmt_clean, quality=quality)
         elapsed = time.perf_counter() - t0
         return UpscaleResult(

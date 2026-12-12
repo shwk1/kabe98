@@ -5,10 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap, QResizeEvent
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 from kabe98.core.config import AppConfig
 from kabe98.core.search import SearchItem, SearchPage, SearchQuery
 from kabe98.gui.theme import mono_font
+from kabe98.gui.widgets.image_preview import ImagePreviewPanel
 from kabe98.gui.workers import (
     DirectDownloadWorker,
     PreviewImageWorker,
@@ -37,14 +37,21 @@ class ExplorePane(QWidget):
     send_to_upscale = Signal(list)  # list[Path]
     wallpapers_changed = Signal()
     staging_added = Signal(list)  # list[Path]
+    status_message = Signal(str)
 
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        monitor_size: tuple[int, int] = (1920, 1080),
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._config = config
+        self._monitor_size = monitor_size
         self._items: list[SearchItem] = []
         self._current_page = 1
         self._last_page = 1
-        self._preview_pixmap: QPixmap | None = None
+        self._random_seed: str | None = None
         self._preview_item_id: str | None = None
         self._search_gen = 0
         self._retired_workers: list[object] = []
@@ -70,9 +77,31 @@ class ExplorePane(QWidget):
                 else None
             )
 
+    def shutdown(self) -> None:
+        """Cancel and drain all background workers on application exit."""
+        workers = [
+            self._search_worker,
+            self._thumb_worker,
+            self._preview_worker,
+            self._dl_worker,
+            *list(self._retired_workers),
+        ]
+        for w in workers:
+            if w is None:
+                continue
+            if hasattr(w, "cancel"):
+                w.cancel()
+        for w in workers:
+            if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                w.wait(1500)
+
+    def focus_search(self) -> None:
+        self.query_edit.setFocus()
+        self.query_edit.selectAll()
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
         # Search bar + essential filters
@@ -182,15 +211,11 @@ class ExplorePane(QWidget):
         right_box = QGroupBox("Vista previa y acción rápida")
         r_layout = QVBoxLayout(right_box)
 
-        self.preview_frame = QFrame()
-        self.preview_frame.setProperty("sunken", True)
-        pf_layout = QVBoxLayout(self.preview_frame)
-        pf_layout.setContentsMargins(4, 4, 4, 4)
-        self.preview_lbl = QLabel("Selecciona una miniatura para previsualizar")
-        self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_lbl.setMinimumSize(300, 200)
-        pf_layout.addWidget(self.preview_lbl)
-        r_layout.addWidget(self.preview_frame, 1)
+        self.preview_panel = ImagePreviewPanel(
+            "Selecciona una miniatura para previsualizar",
+            min_size=(300, 200),
+        )
+        r_layout.addWidget(self.preview_panel, 1)
 
         self.meta_lbl = QLabel("Sin selección.")
         self.meta_lbl.setFont(mono_font(9))
@@ -217,11 +242,16 @@ class ExplorePane(QWidget):
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
 
+    def _meets_monitor(self, item: SearchItem) -> bool:
+        mw, mh = self._monitor_size
+        return item.width >= mw and item.height >= mh
+
     def _on_source_changed(self) -> None:
         is_wh = self.source_combo.currentData() == "wallhaven"
         self.category_combo.setEnabled(is_wh)
 
     def _build_query(self, page: int) -> SearchQuery:
+        seed = self._random_seed if (page > 1 and self._random_seed) else ""
         return SearchQuery(
             source=str(self.source_combo.currentData()),
             query=self.query_edit.text().strip(),
@@ -230,6 +260,7 @@ class ExplorePane(QWidget):
             min_resolution=str(self.res_combo.currentData()),
             orientation=str(self.orient_combo.currentData()),
             page=page,
+            seed=seed,
         )
 
     def _run_search(self, page: int = 1) -> None:
@@ -238,6 +269,9 @@ class ExplorePane(QWidget):
         self._retire_worker(self._preview_worker)
         self._thumb_worker = None
         self._preview_worker = None
+
+        if page <= 1:
+            self._random_seed = None
 
         self._search_gen += 1
         gen = self._search_gen
@@ -259,16 +293,18 @@ class ExplorePane(QWidget):
         self._items = result.items
         self._current_page = result.page
         self._last_page = result.last_page
+        if result.seed:
+            self._random_seed = result.seed
 
         self.results_list.clear()
-        self._preview_pixmap = None
+        self.results_list.scrollToTop()
         self._preview_item_id = None
-        self.preview_lbl.setPixmap(QPixmap())
-        self.preview_lbl.setText("Selecciona una miniatura para previsualizar")
+        self.preview_panel.set_placeholder("Selecciona una miniatura para previsualizar")
         self.meta_lbl.setText("Sin selección.")
 
         for idx, item in enumerate(self._items):
-            label = f"{item.width}×{item.height} ({item.aspect_label})"
+            badge = " ✓≥mon" if self._meets_monitor(item) else ""
+            label = f"{item.width}×{item.height}{badge}\n({item.aspect_label})"
             lw_item = QListWidgetItem(label)
             lw_item.setData(Qt.ItemDataRole.UserRole, idx)
             lw_item.setToolTip(f"{item.filename_stem}{item.ext} — {item.size_human}")
@@ -323,40 +359,35 @@ class ExplorePane(QWidget):
             return
         item = self._items[idx]
         self._preview_item_id = item.item_id
+        mw, mh = self._monitor_size
+        monitor_note = (
+            f"✓ ≥ monitor ({mw}×{mh} — listo para guardar directo)"
+            if self._meets_monitor(item)
+            else f"↓ < monitor ({mw}×{mh} — recomendado escalar en GPU)"
+        )
         self.meta_lbl.setText(
             f"Fuente: {item.source} | ID: {item.item_id}\n"
-            f"Resolución: {item.width}×{item.height} ({item.aspect_label})\n"
-            f"Formato: {item.ext.lstrip('.').upper()} | Peso: {item.size_human}"
+            f"Resolución: {item.width}×{item.height} ({item.aspect_label}) | {item.size_human}\n"
+            f"{monitor_note}"
         )
-        self.preview_lbl.setText("Cargando vista previa...")
+        self.preview_panel.set_placeholder("Cargando vista previa...")
 
         self._retire_worker(self._preview_worker)
         self._preview_worker = PreviewImageWorker(item, self._config.thumbs_dir)
         self._preview_worker.preview_ready.connect(self._on_preview_ready)
+        self._preview_worker.preview_failed.connect(self._on_preview_failed)
         self._preview_worker.start()
         self._sync_buttons()
 
     def _on_preview_ready(self, item_id: str, data: bytes) -> None:
         if item_id != self._preview_item_id:
             return
-        pix = QPixmap()
-        if pix.loadFromData(data):
-            self._preview_pixmap = pix
-            self._render_preview()
+        self.preview_panel.load_bytes(data)
 
-    def _render_preview(self) -> None:
-        if self._preview_pixmap is None or self._preview_pixmap.isNull():
+    def _on_preview_failed(self, item_id: str, _err: str) -> None:
+        if item_id != self._preview_item_id:
             return
-        scaled = self._preview_pixmap.scaled(
-            self.preview_lbl.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview_lbl.setPixmap(scaled)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._render_preview()
+        self.preview_panel.set_placeholder("No se pudo cargar la vista previa.")
 
     def _selected_search_items(self) -> list[SearchItem]:
         out: list[SearchItem] = []
@@ -402,10 +433,14 @@ class ExplorePane(QWidget):
     def _on_downloads_finished(self, paths: list[Path], mode: str) -> None:
         self._sync_buttons()
         if mode == "wallpapers":
-            self.dl_status_lbl.setText(f"Guardado(s) {len(paths)} fondo(s) en ~/Pictures/Wallpapers.")
+            msg = f"Guardado(s) {len(paths)} fondo(s) en ~/Pictures/Wallpapers."
+            self.dl_status_lbl.setText(msg)
+            self.status_message.emit(msg)
             self.wallpapers_changed.emit()
         else:
-            self.dl_status_lbl.setText(f"{len(paths)} fondo(s) enviado(s) al escalador GPU.")
+            msg = f"{len(paths)} fondo(s) enviado(s) al escalador GPU."
+            self.dl_status_lbl.setText(msg)
+            self.status_message.emit(msg)
             self.staging_added.emit(paths)
             self.send_to_upscale.emit(paths)
 

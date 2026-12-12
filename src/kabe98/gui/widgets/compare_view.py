@@ -123,9 +123,9 @@ class BeforeAfterView(QWidget):
         painter.setPen(QPen(QColor("#1084d0"), 1))
         painter.drawLine(QPointF(split_x, target.top()), QPointF(split_x, target.bottom()))
 
-        # Corner badges
-        self._draw_badge(painter, int(target.left()) + 8, int(target.top()) + 8, "ANTES (ORIGINAL)")
-        self._draw_badge(painter, int(target.right()) - 150, int(target.top()) + 8, "DESPUÉS (GPU)")
+        # Viewport-anchored corner badges (always visible even at >100% zoom)
+        self._draw_badge(painter, 8, 8, "ANTES (ORIGINAL)")
+        self._draw_badge(painter, max(158, self.width() - 150), 8, "DESPUÉS (GPU)")
 
     @staticmethod
     def _draw_badge(painter: QPainter, x: int, y: int, text: str) -> None:
@@ -174,9 +174,14 @@ class BeforeAfterView(QWidget):
         delta = event.angleDelta().y()
         if delta == 0:
             return
-        cur = self._zoom if self._zoom > 0.0 else 1.0
+        if self._zoom > 0.0:
+            cur = self._zoom
+        else:
+            img_w = max(1.0, float(self._after.width()))
+            img_h = max(1.0, float(self._after.height()))
+            cur = min(self.width() / img_w, self.height() / img_h)
         factor = 1.2 if delta > 0 else 1 / 1.2
-        self.set_zoom(max(0.25, min(8.0, cur * factor)))
+        self.set_zoom(max(0.1, min(8.0, cur * factor)))
 
     def _update_split(self, mouse_x: float) -> None:
         rect = self._image_rect()

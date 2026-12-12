@@ -10,6 +10,7 @@ from PySide6.QtCore import QSize, QThread, Signal
 from PySide6.QtGui import QImageReader
 
 from kabe98.core.downloader import DownloadJob, DownloadResult, run_download_job
+from kabe98.core.library import list_wallpapers
 from kabe98.core.models import ModelSpec, download_model
 from kabe98.core.search import (
     SearchItem,
@@ -52,6 +53,7 @@ class DownloadWorker(QThread):
 class ModelDownloadWorker(QThread):
     progress = Signal(int, int)  # downloaded_bytes, total_bytes
     finished_path = Signal(object)  # Path
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(self, spec: ModelSpec, models_dir: Path) -> None:
@@ -72,15 +74,17 @@ class ModelDownloadWorker(QThread):
                 cancel_check=self._cancel.is_set,
             )
             self.finished_path.emit(path)
+        except InterruptedError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
 class UpscaleBatchWorker(QThread):
-    item_started = Signal(int, int, str)  # index, total, filename
+    item_started = Signal(int, int, str)  # row_index, total_pending, filename
     tile_progress = Signal(int, int)  # done_tiles, total_tiles
-    item_finished = Signal(int, object)  # index, UpscaleResult
-    item_failed = Signal(int, str)  # index, error
+    item_finished = Signal(int, object)  # row_index, UpscaleResult
+    item_failed = Signal(int, str)  # row_index, error
     batch_finished = Signal(bool)  # cancelled
 
     def __init__(
@@ -90,6 +94,7 @@ class UpscaleBatchWorker(QThread):
         out_dir: Path,
         model_path: Path,
         *,
+        row_indices: list[int] | None = None,
         tile_size: int = 512,
         tile_pad: int = 24,
         target_size: tuple[int, int] | None = None,
@@ -99,6 +104,7 @@ class UpscaleBatchWorker(QThread):
         super().__init__()
         self._engine = engine
         self._files = files
+        self._row_indices = row_indices if row_indices is not None else list(range(len(files)))
         self._out_dir = out_dir
         self._model_path = model_path
         self._tile_size = tile_size
@@ -115,11 +121,11 @@ class UpscaleBatchWorker(QThread):
         total = len(self._files)
         cancelled = False
         try:
-            for idx, path in enumerate(self._files):
+            for row_idx, path in zip(self._row_indices, self._files, strict=True):
                 if self._cancel.is_set():
                     cancelled = True
                     break
-                self.item_started.emit(idx, total, path.name)
+                self.item_started.emit(row_idx, total, path.name)
                 try:
                     res: UpscaleResult = self._engine.upscale_file(
                         path,
@@ -133,12 +139,12 @@ class UpscaleBatchWorker(QThread):
                         progress_cb=self.tile_progress.emit,
                         cancel_check=self._cancel.is_set,
                     )
-                    self.item_finished.emit(idx, res)
+                    self.item_finished.emit(row_idx, res)
                 except InterruptedError:
                     cancelled = True
                     break
                 except Exception as exc:
-                    self.item_failed.emit(idx, str(exc))
+                    self.item_failed.emit(row_idx, str(exc))
         finally:
             # Release VRAM cleanly when the batch completes so idle VRAM stays minimal
             self._engine.unload()
@@ -192,7 +198,8 @@ class ThumbLoaderWorker(QThread):
             return idx, None
 
     def run(self) -> None:
-        with ThreadPoolExecutor(max_workers=self._max_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=self._max_workers)
+        try:
             futures = [
                 pool.submit(self._fetch_one, idx, item.thumb_url)
                 for idx, item in enumerate(self._items)
@@ -203,10 +210,14 @@ class ThumbLoaderWorker(QThread):
                 idx, data = fut.result()
                 if data is not None and not self._cancel.is_set():
                     self.thumb_ready.emit(self._generation, idx, data)
+        finally:
+            # Do not block QThread exit on in-flight HTTP thumbnails when cancelled
+            pool.shutdown(wait=not self._cancel.is_set(), cancel_futures=True)
 
 
 class PreviewImageWorker(QThread):
     preview_ready = Signal(str, bytes)  # item_id, image_bytes
+    preview_failed = Signal(str, str)  # item_id, error
 
     def __init__(self, item: SearchItem, cache_dir: Path) -> None:
         super().__init__()
@@ -224,8 +235,9 @@ class PreviewImageWorker(QThread):
             data = fetch_cached_image_bytes(self._item.preview_url, self._cache_dir)
             if not self._cancel.is_set():
                 self.preview_ready.emit(self._item.item_id, data)
-        except Exception:
-            pass
+        except Exception as exc:
+            if not self._cancel.is_set():
+                self.preview_failed.emit(self._item.item_id, str(exc))
 
 
 class DirectDownloadWorker(QThread):
@@ -243,18 +255,40 @@ class DirectDownloadWorker(QThread):
         self._items = items
         self._dest_dir = dest_dir
         self._mode = mode
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:
         saved: list[Path] = []
         total = len(self._items)
         try:
             for idx, item in enumerate(self._items, 1):
+                if self._cancel.is_set():
+                    break
                 self.item_progress.emit(idx, total, f"{item.filename_stem}{item.ext}")
                 path = download_search_item(item, self._dest_dir)
                 saved.append(path)
-            self.finished_downloads.emit(saved, self._mode)
+            if not self._cancel.is_set():
+                self.finished_downloads.emit(saved, self._mode)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if not self._cancel.is_set():
+                self.failed.emit(str(exc))
+
+
+class LibraryScanWorker(QThread):
+    """Scans ~/Pictures/Wallpapers off the UI thread."""
+
+    scan_ready = Signal(list)  # list[ImageInfo]
+
+    def __init__(self, wallpapers_dir: Path) -> None:
+        super().__init__()
+        self._wallpapers_dir = wallpapers_dir
+
+    def run(self) -> None:
+        items = list_wallpapers(self._wallpapers_dir)
+        self.scan_ready.emit(items)
 
 
 class StagingThumbWorker(QThread):

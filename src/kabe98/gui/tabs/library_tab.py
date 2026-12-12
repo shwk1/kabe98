@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
-    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -23,19 +22,24 @@ from PySide6.QtWidgets import (
 
 from kabe98.core.config import AppConfig
 from kabe98.core.image_ops import ImageInfo
-from kabe98.core.library import apply_plasma_wallpaper, list_wallpapers, trash_wallpaper
+from kabe98.core.library import apply_plasma_wallpaper, trash_wallpaper
 from kabe98.gui.theme import mono_font
+from kabe98.gui.widgets.image_preview import ImagePreviewPanel
+from kabe98.gui.workers import LibraryScanWorker
 
 
 class LibraryTab(QWidget):
     send_to_upscale = Signal(list)  # list[Path]
     count_changed = Signal(int)
+    status_message = Signal(str)
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._all_items: list[ImageInfo] = []
         self._filtered: list[ImageInfo] = []
+        self._scan_worker: LibraryScanWorker | None = None
+        self._pending_refresh = False
         self._build_ui()
         self.refresh()
 
@@ -92,14 +96,11 @@ class LibraryTab(QWidget):
         preview_box = QGroupBox("Vista previa y acciones")
         p_layout = QVBoxLayout(preview_box)
 
-        self.preview_frame = QFrame()
-        self.preview_frame.setProperty("sunken", True)
-        pf_layout = QVBoxLayout(self.preview_frame)
-        self.preview_lbl = QLabel("Selecciona un fondo de la lista")
-        self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_lbl.setMinimumSize(320, 200)
-        pf_layout.addWidget(self.preview_lbl)
-        p_layout.addWidget(self.preview_frame, 1)
+        self.preview_panel = ImagePreviewPanel(
+            "Selecciona un fondo de la lista",
+            min_size=(320, 200),
+        )
+        p_layout.addWidget(self.preview_panel, 1)
 
         self.info_lbl = QLabel("")
         self.info_lbl.setFont(mono_font(9))
@@ -119,7 +120,7 @@ class LibraryTab(QWidget):
 
         self.trash_btn = QPushButton("Mover a Papelera")
         self.trash_btn.setEnabled(False)
-        self.trash_btn.clicked.connect(self._trash_selected)
+        self.trash_btn.clicked.connect(self.trash_selected)
         p_layout.addWidget(self.trash_btn)
 
         splitter.addWidget(preview_box)
@@ -127,10 +128,29 @@ class LibraryTab(QWidget):
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
 
+    def focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def shutdown(self) -> None:
+        if self._scan_worker and self._scan_worker.isRunning():
+            self._scan_worker.wait(1500)
+
     def refresh(self) -> None:
-        self._all_items = list_wallpapers(self._config.wallpapers_dir)
+        if self._scan_worker and self._scan_worker.isRunning():
+            self._pending_refresh = True
+            return
+        self._pending_refresh = False
+        self._scan_worker = LibraryScanWorker(self._config.wallpapers_dir)
+        self._scan_worker.scan_ready.connect(self._on_scan_ready)
+        self._scan_worker.start()
+
+    def _on_scan_ready(self, items: list[ImageInfo]) -> None:
+        self._all_items = items
         self.count_changed.emit(len(self._all_items))
         self._apply_filter()
+        if self._pending_refresh:
+            self.refresh()
 
     def _apply_filter(self) -> None:
         mode = self.filter_combo.currentData()
@@ -171,8 +191,7 @@ class LibraryTab(QWidget):
 
     def _on_selection_changed(self, row: int, _col: int, _prev_r: int, _prev_c: int) -> None:
         if row < 0 or row >= len(self._filtered):
-            self.preview_lbl.setPixmap(QPixmap())
-            self.preview_lbl.setText("Sin selección")
+            self.preview_panel.set_placeholder("Sin selección")
             self.info_lbl.setText("")
             self.upscale_btn.setEnabled(False)
             self.apply_btn.setEnabled(False)
@@ -180,16 +199,7 @@ class LibraryTab(QWidget):
             return
 
         info = self._filtered[row]
-        pix = QPixmap(str(info.path))
-        if not pix.isNull():
-            scaled = pix.scaled(
-                self.preview_lbl.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self.preview_lbl.setPixmap(scaled)
-        else:
-            self.preview_lbl.setText("No se pudo cargar vista previa")
+        self.preview_panel.load_path(info.path)
 
         prot_note = "\n[Protegido: symlink de NixOS /nix/store]" if info.is_protected else ""
         self.info_lbl.setText(
@@ -212,11 +222,11 @@ class LibraryTab(QWidget):
             return
         ok, msg = apply_plasma_wallpaper(info.path)
         if ok:
-            QMessageBox.information(self, "KDE Plasma", msg)
+            self.status_message.emit(msg)
         else:
             QMessageBox.warning(self, "KDE Plasma", msg)
 
-    def _trash_selected(self) -> None:
+    def trash_selected(self) -> None:
         info = self._current_info()
         if not info or info.is_protected:
             return
@@ -230,6 +240,7 @@ class LibraryTab(QWidget):
             return
         try:
             trash_wallpaper(info.path)
+            self.status_message.emit(f"Movido a Papelera: {info.path.name}")
             self.refresh()
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))

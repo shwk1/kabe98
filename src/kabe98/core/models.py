@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
+from .search import stream_to_file
 
 # .pt (TorchScript) is intentionally blocked to prevent arbitrary code execution via torch.jit.load
 MODEL_EXTENSIONS: frozenset[str] = frozenset({".pth", ".safetensors"})
@@ -189,36 +189,12 @@ def download_model(
 
     models_dir.mkdir(parents=True, exist_ok=True)
     dest = models_dir / spec.filename
-    tmp = models_dir / f".{spec.filename}.part"
-    hasher = hashlib.sha256()
-
-    try:
-        with httpx.Client(follow_redirects=True, timeout=60.0) as client:
-            with client.stream("GET", spec.url) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("content-length", "0"))
-                if total > MAX_MODEL_BYTES:
-                    raise ValueError(f"El modelo excede el límite de {MAX_MODEL_BYTES // (1024*1024)} MB.")
-                downloaded = 0
-                with tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=128 * 1024):
-                        if cancel_check and cancel_check():
-                            raise InterruptedError("Descarga de modelo cancelada.")
-                        downloaded += len(chunk)
-                        if downloaded > MAX_MODEL_BYTES:
-                            raise ValueError("Descarga abortada: tamaño de modelo excede el límite.")
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        if progress_cb:
-                            progress_cb(downloaded, total)
-
-        if spec.sha256 and hasher.hexdigest().lower() != spec.sha256.lower():
-            raise ValueError(
-                f"SHA-256 inválido al descargar {spec.filename}: "
-                f"esperado {spec.sha256[:12]}..., obtenido {hasher.hexdigest()[:12]}..."
-            )
-        tmp.replace(dest)
-        return dest
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    return stream_to_file(
+        spec.url,
+        dest,
+        max_bytes=MAX_MODEL_BYTES,
+        timeout=60.0,
+        progress_cb=progress_cb,
+        cancel_check=cancel_check,
+        expected_sha256=spec.sha256,
+    )
