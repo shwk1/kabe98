@@ -1,6 +1,6 @@
 # kabe98 `v1.1.2 "Ñio"`
 
-Aplicación de escritorio en Python (PySide6) para descubrir fondos de pantalla, escalarlos en GPU con **PyTorch (CUDA)** y **Spandrel**, y mantener curada la colección en `~/Pictures/Wallpapers`. Diseñada para **NixOS** con **KDE Plasma 6** y estilo Neo-Win98 adaptable al tema claro u oscuro del escritorio.
+Aplicación de escritorio en Python (PySide6) para buscar fondos de pantalla, escalarlos en GPU con PyTorch (CUDA) y Spandrel, y organizarlos en `~/Pictures/Wallpapers`. La hice para NixOS con KDE Plasma 6; usa el estilo Neo-Win98, claro u oscuro según el escritorio.
 
 ![kabe98: pestaña Escalar (GPU)](docs/img/kabe98-escalar.png)
 
@@ -15,10 +15,10 @@ La interfaz organiza el proceso en cuatro pestañas:
 
 ## Requisitos y alcance
 
-- **GPU NVIDIA con CUDA:** obligatoria para el escalado; CUDA se inicializa de forma diferida solo al escalar.
-- **Entorno y tamaño:** Python 3.12 y [`uv`](https://github.com/astral-sh/uv). Al incluir PyTorch con soporte CUDA, el entorno virtual ocupa varios GB.
-- **Plataforma:** probado únicamente en NixOS con KDE Plasma 6 (la acción de fijar el fondo depende de Plasma).
-- **Seguridad de modelos:** rechaza archivos `.pt` y valida con SHA-256 todos los modelos descargados.
+- El escalado necesita una GPU NVIDIA con CUDA. CUDA se carga solo al escalar.
+- Python 3.12 y [`uv`](https://github.com/astral-sh/uv). Al incluir PyTorch con soporte CUDA, el entorno virtual ocupa varios GB.
+- Probado solo en NixOS con KDE Plasma 6 (la acción de fijar el fondo depende de Plasma).
+- Por seguridad, rechaza archivos `.pt` y verifica con SHA-256 los modelos descargados.
 
 ## Uso
 
@@ -56,7 +56,7 @@ El lanzador reenvía cualquier opción directamente al CLI:
 
 ## Arquitectura
 
-La lógica de negocio (`src/kabe98/core/`) está desacoplada de la capa Qt (`src/kabe98/gui/`), lo que permite ejecutar pruebas unitarias sin abrir ventanas gráficas.
+La lógica (`src/kabe98/core/`) está separada de la interfaz Qt (`src/kabe98/gui/`), así que las pruebas corren sin abrir ventanas.
 
 ## Ecosistema relacionado
 
