@@ -41,3 +41,9 @@ El núcleo (`src/kabe98/core/`) está desacoplado de Qt (`src/kabe98/gui/`):
 2. **Escalar (GPU)**: escalado FP16 con *tiling* y backoff automático ante CUDA OOM, columna de salida estimada, modelos `[Foto/General]` y `[Anime]` descargables con cancelación, más soporte para `.safetensors`/`.pth` locales (`.pt` bloqueado).
 3. **Comparar / Aprobar**: visor dividido Antes/Después con caché de viewport, recorte manual opcional (`16:9`, `16:10`, `4:3`), **Aprobar y fijar en Plasma**, **Aprobar todo** y **Re-escalar con otro modelo**.
 4. **Colección**: escaneo asíncrono de `~/Pictures/Wallpapers`, selección múltiple, ordenación por columnas, envío a GPU y papelera XDG segura.
+
+---
+
+## Licencia
+
+[MIT](LICENSE) © 2026 shwk1
