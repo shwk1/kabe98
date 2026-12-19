@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from PIL import Image
 
+from . import tsui
 from .config import IMAGE_EXTENSIONS
 from .image_ops import ImageInfo, inspect_image, normalize_output_format, save_image
 
@@ -107,7 +108,9 @@ def trash_wallpaper(path: Path) -> Path:
 
 
 def apply_plasma_wallpaper(path: Path) -> tuple[bool, str]:
-    """Try setting wallpaper via KDE Plasma CLI if available."""
+    """Set wallpaper via Tsui when its socket exists, else via KDE Plasma CLI."""
+    if tsui.socket_exists():
+        return tsui.apply_wallpaper(path)
     tool = shutil.which("plasma-apply-wallpaperimage")
     if not tool:
         return (

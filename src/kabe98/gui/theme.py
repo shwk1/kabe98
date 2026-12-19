@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import configparser
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
+
+from kabe98.core import tsui
 
 
 @dataclass(frozen=True)
@@ -291,9 +294,41 @@ def build_stylesheet(t: ThemeTokens) -> str:
     """
 
 
+def use_tsui_theme() -> bool:
+    """Tsui palette if its socket exists, or its config exists and KDE is not running."""
+    if tsui.socket_exists():
+        return True
+    kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    return tsui.config_path().is_file() and not kde
+
+
+def tsui_tokens() -> ThemeTokens:
+    p = tsui.read_palette()
+    return ThemeTokens(
+        mode="dark",
+        window=p["bg"],
+        view=p["surface"],
+        button=p["surface_active"],
+        text=p["text"],
+        muted_text=p["text_dim"],
+        accent=p["accent"],
+        focus=p["accent"],
+        accent_text=p["bg"],
+        bevel_light=p["highlight"],
+        bevel_dark=p["shadow"],
+        bevel_deep=p["shadow"],
+        tooltip_bg=p["surface_active"],
+        tooltip_fg=p["text"],
+        teal=p["accent"],
+    )
+
+
 def apply_neo_win98_theme(app: QApplication, mode: str = "auto") -> ThemeTokens:
-    resolved = detect_plasma_mode() if mode == "auto" else mode
-    tokens = WIN98_DARK if resolved == "dark" else WIN98_LIGHT
+    if mode == "auto" and use_tsui_theme():
+        tokens = tsui_tokens()
+    else:
+        resolved = detect_plasma_mode() if mode == "auto" else mode
+        tokens = WIN98_DARK if resolved == "dark" else WIN98_LIGHT
     app.setStyle("Fusion")
     app.setFont(QFont("Iosevka Aile", 10))
     app.setPalette(build_palette(tokens))
