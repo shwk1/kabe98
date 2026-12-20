@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 from PIL import Image
 
-from . import tsui
+from . import shutter, tsui
 from .config import IMAGE_EXTENSIONS
 from .image_ops import ImageInfo, inspect_image, normalize_output_format, save_image
 
@@ -108,6 +108,14 @@ def trash_wallpaper(path: Path) -> Path:
 
 
 def apply_plasma_wallpaper(path: Path) -> tuple[bool, str]:
+    """Apply a static wallpaper, then pause Shutter's slideshow so it stays."""
+    ok, msg = _apply_static_wallpaper(path)
+    if ok and shutter.pause_slideshow():
+        msg += " (Shutter slideshow paused)"
+    return ok, msg
+
+
+def _apply_static_wallpaper(path: Path) -> tuple[bool, str]:
     """Set wallpaper via Tsui when its socket exists, else via KDE Plasma CLI."""
     if tsui.socket_exists():
         return tsui.apply_wallpaper(path)
